@@ -47,15 +47,17 @@ This file tracks implementation against the bee-work construction handbook. A ph
 
 - Chat Gateway jobs are bound to their owning web session; a different authenticated session receives the same 404 response as a missing job.
 - Chat Gateway artifact reads carry the active session ID, and Bus rejects reads without a matching Owner or Session.
-- Tasks and artifacts persist separate Owner ID, Client ID, and Session ID fields. Front Door registry entries now support separate Client ID, Owner ID, and Agent ID bindings; Front Door overwrites caller-supplied identity fields before forwarding task creation, claim, heartbeat, completion, state, and artifact operations.
-- Bus state tool results are scoped to an Owner or internal Client. Tenant-scoped views do not expose the global Agent presence roster. The global state resource is exposed through Front Door only to admin-role clients.
+- Tasks and artifacts persist separate Owner ID, Client ID, and Session ID fields. Front Door registry entries now support separate Client ID, Owner ID, and Agent ID bindings; Front Door overwrites caller-supplied identity fields before forwarding task creation, claim, heartbeat, completion, presence, cancellation, state, and artifact operations.
+- Bus state tool results are scoped to an Owner or internal Client. Tenant-scoped views expose only agents associated with that Owner's tasks; the global Agent roster remains admin-only.
 - Task audit events carry Owner, Client, Session, generation, and reason-code fields. SQLite triggers prevent application-level UPDATE and DELETE of event rows.
 - Chat Gateway cookies remain Secure by default. COOKIE_SECURE=false is an explicit local-HTTP-only override.
 - Regression tests cover cross-owner and cross-session artifact reads, owner/client state filtering, audit metadata, append-only enforcement, chat job session isolation, and identity binding helpers.
 - Added Front Door middleware tests proving authenticated requests receive registry-bound Client/Owner/Role identity, disabled static credentials are rejected on the next request, and invalid credentials do not reach the handler.
 - Added commander-versus-worker default-deny allowlist tests for tools and resources.
+- Added an authenticated Front Door → Bus MCP integration test covering bearer authentication, tool policy, and registry-bound identity injection. The Bus endpoint is a deterministic MCP fixture; Bus state behavior is tested separately.
+- Added tenant-scoped agent presence records keyed by Agent/Owner/Client. Claim, heartbeat, completion, and authenticated presence pings refresh the relevant tenant association; owner-scoped board snapshots expose only associated agents, while admin snapshots retain the global roster.
 
-**Remaining P2 work:** exercise the complete authenticated MCP request path from Front Door through Bus (including cancellation, token revocation, and role/allowlist combinations); add per-owner presence/roster semantics; test authorization rollback paths; and complete the security audit review. Artifact-key collision rollback is covered by the P1/P2 regression suite.
+**Remaining P2 work:** extend the Front Door → Bus integration fixture to cover the full registered-tool matrix and OAuth token revocation; test authorization rollback paths; and complete the security audit review. Artifact-key collision rollback is covered by the P1/P2 regression suite.
 
 ## P3–P6 — Team Orchestrator and operations
 
