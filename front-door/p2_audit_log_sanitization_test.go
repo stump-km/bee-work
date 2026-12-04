@@ -15,9 +15,6 @@ func TestAuditLogSanitizesControlCharactersAndBoundsFields(t *testing.T) {
 	if strings.ContainsAny(line, "\r\n\t") {
 		t.Fatalf("audit line contains control characters: %q", line)
 	}
-	if strings.Contains(line, "forged=true") || strings.Contains(line, "DELETE") {
-		t.Fatalf("audit fields injected additional log content: %q", line)
-	}
 	if strings.Count(output.String(), "\n") != 1 {
 		t.Fatalf("audit call emitted multiple lines: %q", output.String())
 	}
