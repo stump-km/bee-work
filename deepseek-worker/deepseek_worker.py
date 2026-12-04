@@ -3,9 +3,9 @@
 the DSH-configured scnet DeepSeek provider, completes the task with the answer.
 
 Configuration (nothing secret lives in this file):
-  BUS_URL          bus MCP endpoint        (default http://127.0.0.1:8484/mcp)
-  BUS_TOKEN_FILE   file holding the bus bearer token
-                   (default: bus-token.txt next to this script; never committed)
+  GATE_URL         Front Door MCP endpoint (default http://127.0.0.1:8585/mcp)
+  GATE_TOKEN_FILE  file holding this Worker's Front Door token
+                   (default: gate-worker.token next to this script; never committed)
   DSH_CREDENTIALS  DSH credentials YAML    (default ~/.dsh/.credentials.yaml);
                    the provider key is read from its refs section by name.
 Requires: PyYAML.
@@ -13,10 +13,10 @@ Requires: PyYAML.
 import json, os, time, urllib.request, sys, threading
 import yaml
 
-BUS = os.environ.get("BUS_URL", "http://127.0.0.1:8484/mcp")
-BUS_TOKEN = open(os.environ.get(
-    "BUS_TOKEN_FILE",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "bus-token.txt"),
+GATE = os.environ.get("GATE_URL", "http://127.0.0.1:8585/mcp")
+GATE_TOKEN = open(os.environ.get(
+    "GATE_TOKEN_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "gate-worker.token"),
 )).read().strip()
 CREDS = yaml.safe_load(open(os.environ.get(
     "DSH_CREDENTIALS", os.path.expanduser("~/.dsh/.credentials.yaml"))))
@@ -40,8 +40,8 @@ class Bus:
         body = {"jsonrpc": "2.0", "method": method}
         if not notif: body["id"] = self._id
         if params is not None: body["params"] = params
-        req = urllib.request.Request(BUS, data=json.dumps(body).encode(), method="POST")
-        req.add_header("Authorization", f"Bearer {BUS_TOKEN}")
+        req = urllib.request.Request(GATE, data=json.dumps(body).encode(), method="POST")
+        req.add_header("Authorization", f"Bearer {GATE_TOKEN}")
         req.add_header("Content-Type", "application/json")
         req.add_header("Accept", "application/json, text/event-stream")
         if self.session: req.add_header("Mcp-Session-Id", self.session)

@@ -23,28 +23,25 @@ claimed, heartbeated and reviewed.
   (`front-door/favicon.png`) at build time; drop in any PNG under that
   name before building.
 - **deepseek-worker/** — the worker (Python). A resident process that
-  claims `deepseek`-role tasks from the bus, answers them through a
+  connects to Front Door using its own per-Agent token, claims only its
+  registered `deepseek` identity's tasks, answers them through a
   configured LLM provider, and completes them with the full answer as
-  the artifact. If the model returns an empty answer (a reasoning model
-  can burn its whole budget thinking), it retries once at a larger
-  token budget, then fails the task honestly instead of completing it
-  empty. All secrets are read at runtime — the bus token from a local
-  token file, the provider key from a credentials file by reference
-  name; neither file is ever committed.
+  the artifact. It never receives the internal Bus token. If the model
+  returns an empty answer, it retries once at a larger token budget,
+  then fails honestly instead of completing empty. The Front Door token
+  and provider key are read at runtime from private files; neither is
+  committed.
 - **chat-gateway/** — the chat front end (Go). A small web chat that
   turns each user message into a bus task for a role (`/claude`,
   `/code`, `/research` prefixes, DeepSeek by default), polls the board
   through one shared hub goroutine, and returns the worker's answer
-  when the task lands. Access is gated by a single web code from the
-  environment; bus credentials likewise come from the environment.
+  when the task lands. It connects to Front Door through a dedicated
+  `chat-gateway` registry identity, not with the internal Bus token.
+  Access is gated by a single web code from the environment.
   v1 is web-only: the Telegram slot is an empty placeholder in the
   code (no bot token), and the `/claude` role slot stays empty until
   a Claude worker process exists — routing to it simply reports that
   no worker claimed the task.
-
-## Construction handbook
-
-The implementation sequence, architecture contracts, and phase acceptance gates are maintained in the [construction handbook](bee-work-设计施工交付包/bee-work-施工手册.md) and the [architecture v2 reference](bee-work-设计施工交付包/bee-work-总架构设计与施工手册-v2.md). Current implementation status is tracked in [docs/CONSTRUCTION_PROGRESS.md](docs/CONSTRUCTION_PROGRESS.md).
 
 ## Developer quick start (P0)
 
@@ -68,7 +65,7 @@ make dev-up
 make dev-down
 ```
 
-The startup script builds the Go services and writes all local databases, logs, tokens, and OAuth state under `.dev-data/`, which is ignored by Git. The test Worker returns a deterministic response so this stack validates task dispatch and result delivery without provider credentials. The shell scripts require Bash (Git Bash or WSL on Windows).
+The startup script builds the Go services and writes all local databases, logs, per-client Front Door tokens, and OAuth state under `.dev-data/`, which is ignored by Git. Only Front Door receives the internal Bus token; Chat Gateway and each Worker receive separate least-privilege Front Door credentials. The test Worker returns a deterministic response so this stack validates task dispatch and result delivery without provider credentials. The shell scripts require Bash (Git Bash or WSL on Windows).
 
 This is the P0 build baseline, not yet a one-command deployment. Do not start the Bus HTTP listener without setting `MCP_BUS_TOKEN` (or `--token`); unauthenticated HTTP startup is rejected. Runtime databases and credentials must be stored outside the source tree.
 

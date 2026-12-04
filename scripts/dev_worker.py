@@ -5,8 +5,8 @@ import os
 import time
 import urllib.request
 
-BUS_URL = os.environ.get("BUS_URL", "http://127.0.0.1:8484/mcp")
-BUS_TOKEN = os.environ["BUS_TOKEN"]
+GATE_URL = os.environ.get("GATE_URL", "http://127.0.0.1:8585/mcp")
+GATE_TOKEN = os.environ["GATE_TOKEN"]
 ROLE = os.environ.get("WORKER_ROLE", "deepseek")
 AGENT_ID = os.environ.get("WORKER_AGENT_ID", "local-test-worker")
 
@@ -30,9 +30,9 @@ class MCP:
         if params is not None:
             body["params"] = params
         request = urllib.request.Request(
-            BUS_URL, data=json.dumps(body).encode("utf-8"), method="POST"
+            GATE_URL, data=json.dumps(body).encode("utf-8"), method="POST"
         )
-        request.add_header("Authorization", "Bearer " + BUS_TOKEN)
+        request.add_header("Authorization", "Bearer " + GATE_TOKEN)
         request.add_header("Content-Type", "application/json")
         request.add_header("Accept", "application/json, text/event-stream")
         if self.session_id:

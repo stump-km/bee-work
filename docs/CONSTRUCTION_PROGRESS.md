@@ -59,10 +59,11 @@ This file tracks implementation against the bee-work construction handbook. A ph
 - Extended the integration coverage to exercise the role-specific registered-tool matrix and OAuth access-token revocation. An already-open MCP session is rejected on its next request after `/revoke` invalidates its access token.
 - Front Door Bus MCP handshakes now inherit the caller's operation context; per-call HTTP transports close idle connections after session shutdown. A regression test covers a non-responsive Bus handshake.
 - Added tenant-scoped agent presence records keyed by Agent/Owner/Client. Claim, heartbeat, completion, and authenticated presence pings refresh the relevant tenant association; owner-scoped board snapshots expose only associated agents, while admin snapshots retain the global roster.
+- Tightened the internal credential boundary: only Front Door receives the Bus HTTP bearer token. Chat Gateway and each Worker use separate registry-issued Front Door credentials and explicit tool allowlists; Worker role/Agent ID are injected from the registry rather than accepted from request arguments.
+- Chat Gateway now uses a dedicated owner-scoped `chat_state` feed and session-only artifact reads. Its service Owner ID cannot widen artifact reads across browser sessions; ordinary owner clients cannot invoke the internal chat feed.
+- Local development stack now exercises the same topology: Bus → Front Door → Chat Gateway / Worker. The internal Bus token is not passed to either service.
 
-**Security audit fixes completed:** OAuth redirect URI restrictions; persistence-failure rollback across registration, consent, code exchange, refresh, and revocation; constant-time token-digest comparison; refresh-token reuse family revocation; and audit-field sanitization. Artifact-key collision rollback and authorization rejection rollback are covered by regression tests.
-
-**Remaining P2 work:** finish the audit-event schema and access-control acceptance review, including explicit tests for admin-only global views and audit secret exclusion. P2 is not marked complete until the remaining manual acceptance items have evidence.
+**Remaining P2 work:** finish the security audit and verify the same Gate-only credential topology in the production deployment configuration. The current trust model requires the Bus listener and Bus bearer token to remain private to Front Door; a future deployment that exposes Bus directly must add an independently verifiable signed actor context before doing so. Artifact-key collision rollback and authorization rejection rollback are covered by regression tests.
 
 ## P3–P6 — Team Orchestrator and operations
 
