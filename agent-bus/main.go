@@ -1039,7 +1039,7 @@ func buildServer(store *BusStore) *mcp.Server {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO completion_receipts(idempotency_key,task_id,claim_generation,actor_id,status,artifact_key,created_at) VALUES(?,?,?,?,?,?,?)`, idempotencyKey, taskID, generationToken, agentID, status, artKey, nowStr); err != nil { return nil, CompleteTaskOutput{}, err }
 		if err := tx.Commit(); err != nil { return nil, CompleteTaskOutput{}, err }
 		// Completing a task is also proof of life for its tenant roster.
-		now := store.currentTime()
+		now = store.currentTime()
 		_ = store.touchPresenceLocked(ctx, agentID, "", "", now)
 		_ = store.touchOwnerPresenceLocked(ctx, agentID, ownerID, clientID, "", "", now)
 
