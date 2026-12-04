@@ -1951,7 +1951,7 @@ func (g *Gate) pathAuthAudit(next http.Handler) http.Handler {
 		client, ok := g.registry.LookupPathSecret(parts[0])
 		if !ok {
 			http.NotFound(sw, r)
-			g.audit.Log("-", method, tool, auditPath, sw.status)
+			g.audit.Record(auditEventForRequest(Client{}, meta, r, auditPath, sw.status, "deny", "INVALID_PATH_SECRET"))
 			return
 		}
 		ctx := context.WithValue(r.Context(), clientCtxKey{}, client)
