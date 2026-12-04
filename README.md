@@ -42,6 +42,10 @@ claimed, heartbeated and reviewed.
   a Claude worker process exists — routing to it simply reports that
   no worker claimed the task.
 
+## Construction handbook
+
+The implementation sequence, architecture contracts, and phase acceptance gates are maintained in the [construction handbook](bee-work-设计施工交付包/bee-work-施工手册.md) and the [architecture v2 reference](bee-work-设计施工交付包/bee-work-总架构设计与施工手册-v2.md). Current implementation status is tracked in [docs/CONSTRUCTION_PROGRESS.md](docs/CONSTRUCTION_PROGRESS.md).
+
 ## Developer quick start (P0)
 
 Requirements: install the Go toolchains specified by the three module `go.mod` files, Python 3.12+, and Make.
