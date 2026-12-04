@@ -46,8 +46,10 @@ func TestChatGatewayArtifactReadIsBoundToSession(t *testing.T) {
 		t.Fatalf("chat Gateway did not preserve session-only scope: %+v",received)
 	}
 
-	_,err = call(chatClient,"")
-	if err==nil { t.Fatal("chat Gateway artifact read without a session was accepted") }
+	missingSession,missingErr := call(chatClient,"")
+	if missingErr==nil && (missingSession==nil || !missingSession.IsError) {
+		t.Fatal("chat Gateway artifact read without a session was accepted")
+	}
 
 	ownerClient := Client{Name:"owner-console",ClientID:"owner-console",OwnerID:"owner-a",Role:"commander",AllowedTools:[]string{"get_artifact"}}
 	result,err = call(ownerClient,"attacker-session")
