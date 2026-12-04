@@ -92,8 +92,11 @@ files (`clients.json`, `oauth.json`, `gate.env`, `*.token`, `*.url`,
   a tunnel at the owner's domain; the public base URL is configuration,
   not code.
 - DeepSeek and other Workers connect to Gate with separate registry-issued
-  tokens. Each token binds one Agent ID, role, and allowlist; do not place
-  the Bus token in Worker service environments.
+  tokens. Each token binds one Agent ID, role, and allowlist; bind the Worker
+  registry entry to the intended Owner ID as well if it should appear in that
+  Owner's Team roster. Workers should periodically call `ping_presence` while
+  idle so the Owner-scoped roster can distinguish recently active participants.
+  Do not place the Bus token in Worker service environments.
 - Chat Gateway connects to Gate with its own `chat-gateway` service
   identity. It uses an owner-scoped task feed and session-scoped artifact
   reads; do not give it the Bus token.
