@@ -70,7 +70,7 @@ func TestOAuthRefreshAndRevocationPersistenceFailuresRollBack(t *testing.T) {
 	store, access, refresh := newOAuthRevocationTestStore(t)
 	forceOAuthSaveFailure(t, store)
 
-	if _, _, _, err := store.Refresh("oauth-client-1","",refresh); err == nil {
+	if _, _, _, err := store.Refresh("oauth-client-1","client-secret",refresh); err == nil {
 		t.Fatal("Refresh unexpectedly persisted to an invalid path")
 	}
 	if len(store.data.Tokens) != 1 || store.data.Tokens[0].Revoked {
@@ -78,7 +78,7 @@ func TestOAuthRefreshAndRevocationPersistenceFailuresRollBack(t *testing.T) {
 	}
 	if _, ok := store.ResolveAccess(access); !ok { t.Fatal("failed Refresh invalidated the previous access token") }
 
-	if err := store.RevokeToken("oauth-client-1","","access-secret"); err == nil {
+	if err := store.RevokeToken("oauth-client-1","client-secret","access-secret"); err == nil {
 		t.Fatal("RevokeToken unexpectedly persisted to an invalid path")
 	}
 	if len(store.data.Tokens) != 1 || store.data.Tokens[0].Revoked {
