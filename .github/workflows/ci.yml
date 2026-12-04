@@ -27,8 +27,8 @@ jobs:
           go-version-file: ${{ matrix.module }}/go.mod
           cache: true
           cache-dependency-path: ${{ matrix.module }}/go.sum
-      - name: Normalize Go formatting before validation
-        run: gofmt -w *.go
+      - name: Verify Go formatting
+        run: test -z "$(gofmt -l *.go)"
       - name: Test
         run: go test ./...
       - name: Vet
