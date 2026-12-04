@@ -277,6 +277,7 @@ func TestLegacyDatabaseReceivesFencingMigration(t *testing.T) {
             lease_expires TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL
         );
         CREATE TABLE artifacts (artifact_key TEXT PRIMARY KEY, content TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE task_events (event_id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, event_type TEXT NOT NULL, actor_id TEXT NOT NULL DEFAULT '', claim_generation INTEGER NOT NULL DEFAULT 0, occurred_at TEXT NOT NULL, details TEXT NOT NULL DEFAULT '');
         CREATE TABLE agents (agent_id TEXT PRIMARY KEY, role TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', last_seen TEXT NOT NULL);
     `)
     if err != nil { t.Fatal(err) }
@@ -297,8 +298,22 @@ func TestLegacyDatabaseReceivesFencingMigration(t *testing.T) {
         if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil { t.Fatal(err) }
         columns[name] = true
     }
-    for _, required := range []string{"claim_generation", "attempt_count", "last_error"} {
+    for _, required := range []string{"claim_generation", "attempt_count", "last_error", "owner_id", "client_id"} {
         if !columns[required] { t.Errorf("migration did not add %s", required) }
+    }
+    eventRows, err := store.db.Query(`PRAGMA table_info(task_events)`)
+    if err != nil { t.Fatal(err) }
+    eventColumns := map[string]bool{}
+    for eventRows.Next() {
+        var cid, notnull, pk int
+        var name, typ string
+        var dflt sql.NullString
+        if err := eventRows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil { t.Fatal(err) }
+        eventColumns[name] = true
+    }
+    _ = eventRows.Close()
+    for _, required := range []string{"owner_id", "client_id", "session_id", "reason_code"} {
+        if !eventColumns[required] { t.Errorf("migration did not add task_events.%s", required) }
     }
     var versionCount int
     if err := store.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = 1`).Scan(&versionCount); err != nil { t.Fatal(err) }
