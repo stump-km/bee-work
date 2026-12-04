@@ -712,8 +712,11 @@ func (s *BusStore) snapshotForIdentityLocked(ctx context.Context, ownerID, clien
     taskIDs := make(map[string]bool)
     for _, task := range snap.Tasks {
         allowed := false
-        if ownerID != "" && task.OwnerID == ownerID { allowed = true }
-        if clientID != "" && task.ClientID == clientID { allowed = true }
+        if ownerID != "" {
+            allowed = task.OwnerID == ownerID
+        } else if clientID != "" {
+            allowed = task.ClientID == clientID
+        }
         if allowed { filtered = append(filtered, task); taskIDs[task.ID] = true }
     }
     snap.Tasks = filtered
