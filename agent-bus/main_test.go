@@ -40,7 +40,7 @@ func callBusTool[T any](t *testing.T, session *mcp.ClientSession, name string, a
         return out, err
     }
     if result.IsError {
-        return out, fmt.Errorf("tool %s returned error: %s", name, resultText(result))
+        return out, fmt.Errorf("tool %s returned an MCP error", name)
     }
     raw, err := json.Marshal(result.StructuredContent)
     if err != nil {
