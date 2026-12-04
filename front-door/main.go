@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -47,6 +48,65 @@ func (a authRT) RoundTrip(r *http.Request) (*http.Response, error) {
 // contextRT binds every HTTP exchange in an MCP session to the caller's
 // operation context. The MCP SDK may create request contexts internally;
 // this wrapper ensures an outer deadline still bounds the handshake.
+type signedActorClaims struct {
+	ClientID string `json:"client_id"`
+	AgentID string `json:"agent_id"`
+	OwnerID string `json:"owner_id"`
+	Role string `json:"role"`
+	Method string `json:"method"`
+	RequestURI string `json:"request_uri"`
+	Timestamp string `json:"timestamp"`
+	Nonce string `json:"nonce"`
+	BodySHA256 string `json:"body_sha256"`
+}
+
+func actorSigningKey(busToken string) []byte {
+	sum:=sha256.Sum256([]byte("bee-work:gate-bus-actor:v1:"+busToken))
+	return sum[:]
+}
+
+type signedActorRT struct {
+	actor Client
+	key []byte
+	base http.RoundTripper
+}
+
+func (a signedActorRT) RoundTrip(req *http.Request) (*http.Response,error) {
+	req=req.Clone(req.Context())
+	var body []byte
+	if req.Body!=nil {
+		var err error
+		body,err=io.ReadAll(io.LimitReader(req.Body,8<<20))
+		_ = req.Body.Close()
+		if err!=nil{return nil,err}
+		req.Body=io.NopCloser(bytes.NewReader(body))
+		req.ContentLength=int64(len(body))
+	}
+	bodyHash:=sha256.Sum256(body)
+	nonce,err:=randomString(18)
+	if err!=nil{return nil,err}
+	clientID:=strings.TrimSpace(a.actor.ClientID)
+	if clientID==""{clientID=a.actor.Name}
+	claims:=signedActorClaims{
+		ClientID:clientID,AgentID:a.actor.AgentID,OwnerID:a.actor.OwnerID,Role:a.actor.Role,
+		Method:req.Method,RequestURI:req.URL.RequestURI(),Timestamp:fmt.Sprintf("%d",time.Now().Unix()),
+		Nonce:nonce,BodySHA256:hex.EncodeToString(bodyHash[:]),
+	}
+	payload,err:=json.Marshal(claims)
+	if err!=nil{return nil,err}
+	mac:=hmac.New(sha256.New,a.key)
+	_,_=mac.Write(payload)
+	req.Header.Set("X-Bee-Actor-Client-ID",claims.ClientID)
+	req.Header.Set("X-Bee-Actor-Agent-ID",claims.AgentID)
+	req.Header.Set("X-Bee-Actor-Owner-ID",claims.OwnerID)
+	req.Header.Set("X-Bee-Actor-Role",claims.Role)
+	req.Header.Set("X-Bee-Actor-Timestamp",claims.Timestamp)
+	req.Header.Set("X-Bee-Actor-Nonce",claims.Nonce)
+	req.Header.Set("X-Bee-Actor-Body-SHA256",claims.BodySHA256)
+	req.Header.Set("X-Bee-Actor-Signature",hex.EncodeToString(mac.Sum(nil)))
+	return a.base.RoundTrip(req)
+}
+
 type contextRT struct {
 	ctx  context.Context
 	base http.RoundTripper
@@ -60,27 +120,19 @@ type Bus struct {
 	url, tok string
 }
 
-// connect creates a FRESH MCP client session for a single call attempt.
-// The gate previously kept one shared session for all clients and all
-// calls: sess() only locked session creation, CallTool/ReadState then
-// used the session concurrently outside the lock, and any error called
-// reset() which closed the shared session — killing every other
-// in-flight call (the fox's bus_state reads dropping mid-stream).
-// The bus is on localhost and traffic is low, so the per-call handshake
-// cost is fine and buys full isolation between calls.
-func (b *Bus) connect(ctx context.Context) (*mcp.ClientSession, *http.Transport, error) {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.ResponseHeaderTimeout = 30 * time.Second
-	c := mcp.NewClient(&mcp.Implementation{Name: "front-door-gate", Version: "1.0.0"}, nil)
-	session, err := c.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint:   b.url,
-		HTTPClient: &http.Client{Transport: authRT{tok: b.tok, base: contextRT{ctx: ctx, base: tr}}},
-	}, nil)
-	if err != nil {
-		tr.CloseIdleConnections()
-		return nil, nil, err
-	}
-	return session, tr, nil
+// connect creates an isolated MCP session and signs every HTTP exchange with
+// the authenticated registry identity. The Bus token is held only by Gate.
+func (b *Bus) connect(ctx context.Context, actor Client) (*mcp.ClientSession,*http.Transport,error) {
+	tr:=http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout=30*time.Second
+	c:=mcp.NewClient(&mcp.Implementation{Name:"front-door-gate",Version:"1.0.0"},nil)
+	base:=authRT{tok:b.tok,base:contextRT{ctx:ctx,base:tr}}
+	signed:=signedActorRT{actor:actor,key:actorSigningKey(b.tok),base:base}
+	session,err:=c.Connect(ctx,&mcp.StreamableClientTransport{
+		Endpoint:b.url,HTTPClient:&http.Client{Transport:signed},
+	},nil)
+	if err!=nil{tr.CloseIdleConnections();return nil,nil,err}
+	return session,tr,nil
 }
 
 func resultText(res *mcp.CallToolResult) string {
