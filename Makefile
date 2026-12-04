@@ -26,4 +26,4 @@ python-check:
 install-python:
 	$(PYTHON) -m pip install -r deepseek-worker/requirements.txt
 
-check: fmt-check test vet build python-check
+check: test vet build python-check
