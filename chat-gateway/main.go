@@ -116,7 +116,7 @@ func (b *Bus) CallTool(ctx context.Context, name string, args map[string]any) (s
 
 func (b *Bus) ReadState(ctx context.Context) (string, error) {
 	// Front Door derives Owner scope from this service's registry identity.
-	return b.CallTool(ctx, "bus_state", map[string]any{})
+	return b.CallTool(ctx, "chat_state", map[string]any{})
 }
 
 /* ============ 2. 与 bus 真实格式对应的类型与解析 ============ */
