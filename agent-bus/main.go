@@ -520,6 +520,9 @@ func buildServer(store *BusStore) *mcp.Server {
 			return nil, PostTaskOutput{}, err
 		}
 
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,claim_generation,occurred_at,details) VALUES(?,?,?,?,?,?)`, id, "created", creator, 0, nowStr, "task created"); err != nil {
+			return nil, PostTaskOutput{}, err
+		}
 		if err := tx.Commit(); err != nil {
 			return nil, PostTaskOutput{}, err
 		}
