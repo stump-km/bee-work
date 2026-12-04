@@ -39,7 +39,7 @@ This file tracks implementation against the bee-work construction handbook. A ph
 - Cancellation is idempotent for an already-cancelled task. Completed and failed tasks cannot be cancelled. Stale Worker heartbeat/completion requests are fenced by the generation change.
 - Front Door exposes cancellation only to commander/admin clients and overwrites caller-supplied Owner ID with the registry-bound identity. Worker roles cannot invoke it through the Gate.
 
-**Remaining P1 work:** validate the cancellation path in CI and the local stack; review cancellation races across independent Bus processes. Clock-jump behavior is explicitly tested: backward steps cannot shorten a lease, while forward steps may cause early reclaim but generation fencing prevents stale completion. This is not a substitute for synchronized clocks across hosts.
+**Remaining P1 work:** review cancellation races across independent Bus processes. Cancellation state transitions, stale-worker fencing, owner authorization, and local-stack compatibility are covered by CI. Clock-jump behavior is explicitly tested: backward steps cannot shorten a lease, while forward steps may cause early reclaim but generation fencing prevents stale completion. This is not a substitute for synchronized clocks across hosts.
 
 ## P2 — Identity, authorization, and resource isolation
 
@@ -51,13 +51,14 @@ This file tracks implementation against the bee-work construction handbook. A ph
 - Bus state tool results are scoped to an Owner or internal Client. Tenant-scoped views expose only agents associated with that Owner's tasks; the global Agent roster remains admin-only.
 - Task audit events carry Owner, Client, Session, generation, and reason-code fields. SQLite triggers prevent application-level UPDATE and DELETE of event rows.
 - Chat Gateway cookies remain Secure by default. COOKIE_SECURE=false is an explicit local-HTTP-only override.
-- Regression tests cover cross-owner and cross-session artifact reads, owner/client state filtering, audit metadata, append-only enforcement, chat job session isolation, and identity binding helpers.
+- Regression tests cover cross-owner and cross-session artifact reads, owner/client state filtering, audit metadata, append-only enforcement, chat job session isolation, identity binding helpers, and Owner-first isolation when Client IDs are shared.
+- Authorization rejection has explicit no-side-effect assertions: foreign-owner cancellation leaves task state/generation/audit unchanged, and stale-worker completion creates no receipt or state mutation.
 - Added Front Door middleware tests proving authenticated requests receive registry-bound Client/Owner/Role identity, disabled static credentials are rejected on the next request, and invalid credentials do not reach the handler.
 - Added commander-versus-worker default-deny allowlist tests for tools and resources.
 - Added an authenticated Front Door → Bus MCP integration test covering bearer authentication, tool policy, and registry-bound identity injection. The Bus endpoint is a deterministic MCP fixture; Bus state behavior is tested separately.
 - Added tenant-scoped agent presence records keyed by Agent/Owner/Client. Claim, heartbeat, completion, and authenticated presence pings refresh the relevant tenant association; owner-scoped board snapshots expose only associated agents, while admin snapshots retain the global roster.
 
-**Remaining P2 work:** extend the Front Door → Bus integration fixture to cover the full registered-tool matrix and OAuth token revocation; test authorization rollback paths; and complete the security audit review. Artifact-key collision rollback is covered by the P1/P2 regression suite.
+**Remaining P2 work:** extend the Front Door → Bus integration fixture to cover the full registered-tool matrix and OAuth token revocation in one end-to-end path; complete the security audit review. Artifact-key collision rollback and authorization rejection rollback are covered by regression tests.
 
 ## P3–P6 — Team Orchestrator and operations
 
