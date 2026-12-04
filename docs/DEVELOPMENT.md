@@ -31,6 +31,14 @@ The CI workflow performs build, test, vet, formatting, and Python syntax checks 
 
 For local HTTP-only Chat Gateway testing, set `COOKIE_SECURE=false` explicitly; the default is `true` and should remain enabled behind HTTPS in deployed environments.
 
+## Internal service credentials
+
+The Bus HTTP bearer token is an internal Front Door credential. Only Front Door receives `MCP_BUS_TOKEN` / `BUS_TOKEN`. Do not distribute it to Workers or Chat Gateway: Bus tool arguments contain identity fields, so a direct Bus-token holder could otherwise impersonate another Agent or Owner.
+
+Workers connect to `GATE_URL` with their own registry-issued `GATE_TOKEN`. Front Door binds their role and Agent ID from the registry and exposes only explicitly allowlisted tools. Chat Gateway also connects through Front Door using a dedicated `chat-gateway` identity. Its artifact reads must include the browser `session_id`; Front Door forwards those reads as session-scoped, not owner-wide, operations.
+
+The local stack provisions three independent tokens under `.dev-data/`: `local-owner.token`, `local-chat-gateway.token`, and `local-test-worker.token`. Only the internal Bus token is shared between Bus and Front Door. The deterministic Worker and Chat Gateway must not receive it.
+
 ## Current scope
 
-This document establishes the P0 build/test baseline. It does not claim that the services can be safely deployed together from a clean checkout yet. Runtime startup configuration and isolated integration fixtures will be documented as their contracts are verified in the P0/P1 work.
+This document establishes the local build/test baseline and the internal credential boundary. Runtime startup configuration and isolated integration fixtures are verified by the local-stack smoke test.
