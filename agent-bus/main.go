@@ -22,6 +22,8 @@ import (
 type Task struct {
 	ID           string `json:"id"`
 	SessionID    string `json:"session_id,omitempty"`
+	OwnerID      string `json:"owner_id,omitempty"`
+	ClientID     string `json:"client_id,omitempty"`
 	Title        string `json:"title"`
 	TargetRole   string `json:"target_role"`
 	Payload      string `json:"payload"`
@@ -57,6 +59,8 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		seq INTEGER PRIMARY KEY AUTOINCREMENT,
 		id TEXT NOT NULL UNIQUE,
 		session_id TEXT NOT NULL DEFAULT '',
+		owner_id TEXT NOT NULL DEFAULT '',
+		client_id TEXT NOT NULL DEFAULT '',
 		title TEXT NOT NULL,
 		target_role TEXT NOT NULL,
 		payload TEXT NOT NULL,
@@ -100,6 +104,9 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 
 	CREATE TABLE IF NOT EXISTS artifacts (
 		artifact_key TEXT PRIMARY KEY,
+		task_id TEXT NOT NULL DEFAULT '',
+		owner_id TEXT NOT NULL DEFAULT '',
+		session_id TEXT NOT NULL DEFAULT '',
 		content TEXT NOT NULL,
 		updated_at TEXT NOT NULL
 	);
@@ -313,6 +320,8 @@ func (s *BusStore) listPresenceLocked(ctx context.Context, now time.Time) ([]Age
 
 type PostTaskInput struct {
 	SessionID   string `json:"session_id,omitempty" jsonschema:"可选：关联的业务/对话会话 ID"`
+	OwnerID     string `json:"owner_id,omitempty" jsonschema:"可信的人类 Owner 标识，由 Front Door 注入"`
+	ClientID    string `json:"client_id,omitempty" jsonschema:"可信调用 Client 标识，由 Front Door 注入"`
 	Title       string `json:"title" jsonschema:"任务标题"`
 	TargetRole  string `json:"target_role" jsonschema:"负责该任务的角色，例如 researcher、coder、reviewer"`
 	Payload     string `json:"payload" jsonschema:"任务详细指令或上下文"`
@@ -366,6 +375,8 @@ type CompleteTaskOutput struct {
 
 type GetArtifactInput struct {
 	ArtifactKey string `json:"artifact_key" jsonschema:"要读取的共享产物键名"`
+	OwnerID     string `json:"owner_id,omitempty" jsonschema:"授权 Owner 标识"`
+	SessionID   string `json:"session_id,omitempty" jsonschema:"授权 Session 标识"`
 }
 
 type GetArtifactOutput struct {
