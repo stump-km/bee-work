@@ -607,6 +607,20 @@ type OAuthData struct {
 	Tokens   []TokenRecord `json:"tokens"`
 }
 
+func cloneOAuthData(in OAuthData) OAuthData {
+	out := in
+	out.Clients = append([]OAuthClient(nil), in.Clients...)
+	for i := range out.Clients {
+		out.Clients[i].RedirectURIs = append([]string(nil), in.Clients[i].RedirectURIs...)
+		out.Clients[i].GrantTypes = append([]string(nil), in.Clients[i].GrantTypes...)
+		out.Clients[i].ResponseTypes = append([]string(nil), in.Clients[i].ResponseTypes...)
+	}
+	out.Requests = append([]AuthRequest(nil), in.Requests...)
+	out.Codes = append([]AuthCode(nil), in.Codes...)
+	out.Tokens = append([]TokenRecord(nil), in.Tokens...)
+	return out
+}
+
 type OAuthStore struct {
 	path string
 	mu   sync.Mutex
