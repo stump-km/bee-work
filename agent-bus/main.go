@@ -719,7 +719,7 @@ func buildServer(store *BusStore) *mcp.Server {
 		generationToken := in.ClaimGeneration
 		if generationToken <= 0 {
 			var attempts int64
-			err := store.db.QueryRowContext(ctx, `SELECT claim_generation, attempt_count FROM tasks WHERE id=? AND status='in_progress' AND claimed_by=?`, taskID, agentID).Scan(&generationToken, &attempts)
+			err := store.db.QueryRowContext(ctx, `SELECT claim_generation, attempt_count FROM tasks WHERE id=? AND claimed_by=?`, taskID, agentID).Scan(&generationToken, &attempts)
 			if err != nil || attempts != 1 {
 				return nil, CompleteTaskOutput{}, errors.New("claim_generation is required after the first claim attempt")
 			}
@@ -772,7 +772,7 @@ func buildServer(store *BusStore) *mcp.Server {
 		defer func() { _ = tx.Rollback() }()
 		lastError := ""
 		if in.Failed { lastError = strings.TrimSpace(in.Summary) }
-		res, err := tx.ExecContext(ctx, `UPDATE tasks SET status=?, claimed_by=?, summary=?, artifact_key=?, lease_expires='', last_error=?, updated_at=? WHERE id=? AND status='in_progress' AND claimed_by=? AND claim_generation=? AND lease_expires > ?`, status, agentID, in.Summary, artKey, lastError, nowStr, taskID, agentID, in.ClaimGeneration, nowStr)
+		res, err := tx.ExecContext(ctx, `UPDATE tasks SET status=?, claimed_by=?, summary=?, artifact_key=?, lease_expires='', last_error=?, updated_at=? WHERE id=? AND status='in_progress' AND claimed_by=? AND claim_generation=? AND lease_expires > ?`, status, agentID, in.Summary, artKey, lastError, nowStr, taskID, agentID, generationToken, nowStr)
 		if err != nil { return nil, CompleteTaskOutput{}, err }
 		n, err := res.RowsAffected()
 		if err != nil { return nil, CompleteTaskOutput{}, err }
