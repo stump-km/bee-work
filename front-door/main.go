@@ -1784,7 +1784,9 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Description: "读取共享总线的任务概况：按状态计数、最近任务（ID/标题/目标角色/状态）与可用产物键列表",
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in BusStateInput) (*mcp.CallToolResult, BusStateOutput, error) {
-			text, err := b.ReadState(ctx)
+			ownerID := ownerIDForClient(c)
+			if ownerID == "" { return nil, BusStateOutput{}, errors.New("this client has no bound Owner ID") }
+			text, err := b.CallTool(ctx, "bus_state", map[string]any{"owner_id": ownerID})
 			if err != nil {
 				return nil, BusStateOutput{}, err
 			}
@@ -1832,7 +1834,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			return nil, out, nil
 		})
 	}
-	if c.allowsResource("bus://state") {
+	if c.allowsResource("bus://state") && strings.EqualFold(strings.TrimSpace(c.Role), "admin") {
 		server.AddResource(&mcp.Resource{
 			URI:         "bus://state",
 			Name:        "agent-bus-state",
