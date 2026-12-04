@@ -75,13 +75,13 @@ jobs:
           cp agent-bus/snapshot_performance_test.go /tmp/bee-work-base/agent-bus/
           (cd /tmp/bee-work-base/agent-bus && go test -run '^$' -bench '^BenchmarkSnapshotForIdentity$' -benchmem -benchtime=3x -count=5) | tee /tmp/base-bench.txt
           (cd agent-bus && go test -run '^$' -bench '^BenchmarkSnapshotForIdentity$' -benchmem -benchtime=3x -count=5) | tee /tmp/head-bench.txt
-          base_ns="$(grep '^BenchmarkSnapshotForIdentity-' /tmp/base-bench.txt | awk '{print $(NF-2)}' | sort -n | sed -n '3p')"
+          base_ns="$(grep '^BenchmarkSnapshotForIdentity-' /tmp/base-bench.txt | awk '{print $3}' | sort -n | sed -n '3p')"
           head_ns="$(grep '^BenchmarkSnapshotForIdentity-' /tmp/head-bench.txt | awk '{print $(NF-2)}' | sort -n | sed -n '3p')"
           if [ -z "$base_ns" ] || [ -z "$head_ns" ]; then
             echo "Could not extract benchmark medians"
             exit 1
           fi
-          awk -v base="$base_ns" -v head="$head_ns" 'BEGIN { printf "Median snapshot speedup: %.2fx (base %.0f ns/op; PR %.0f ns/op)\\n", base/head, base, head }'
+          awk -v base="$base_ns" -v head="$head_ns" 'BEGIN { printf "Median snapshot speedup: %.2fx (base %.0f ns/op; PR %.0f ns/op)", base/head, base, head; print "" }'
 
   dev-smoke:
     name: Local stack end-to-end smoke test
