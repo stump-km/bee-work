@@ -243,7 +243,12 @@ func TestArtifactAndStateAreScopedToOwnerOrSession(t *testing.T) {
     if len(clientState.Tasks) != 1 || clientState.Tasks[0].OwnerID != "owner-b" {
         t.Fatalf("client-scoped state returned unexpected tasks: %+v", clientState.Tasks)
     }
-    if len(ownerState.Agents) != 0 { t.Fatal("tenant-scoped state leaked global agent presence") }
+    if len(ownerState.Agents) != 1 || ownerState.Agents[0].AgentID != "worker-a" {
+        t.Fatalf("owner-scoped state did not return only its associated worker: %+v", ownerState.Agents)
+    }
+    if len(clientState.Agents) != 0 {
+        t.Fatalf("client-scoped state leaked another tenant's worker presence: %+v", clientState.Agents)
+    }
 }
 
 func TestLegacyWorkerCanHeartbeatAndCompleteFirstAttempt(t *testing.T) {

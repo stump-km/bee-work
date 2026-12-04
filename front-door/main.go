@@ -254,9 +254,11 @@ type GetArtifactOutput struct {
 }
 
 type PingPresenceInput struct {
-	AgentID string `json:"agent_id" jsonschema:"当前 Agent 唯一实例 ID"`
-	Role    string `json:"role,omitempty" jsonschema:"可选：当前 Agent 承担的角色；为空则保留已登记的角色"`
-	Note    string `json:"note,omitempty" jsonschema:"可选：状态备注，如 idle、busy、offline；为空则保留已有备注"`
+	AgentID  string `json:"agent_id" jsonschema:"当前 Agent 唯一实例 ID"`
+	OwnerID  string `json:"owner_id,omitempty"`
+	ClientID string `json:"client_id,omitempty"`
+	Role     string `json:"role,omitempty" jsonschema:"可选：当前 Agent 承担的角色；为空则保留已登记的角色"`
+	Note     string `json:"note,omitempty" jsonschema:"可选：状态备注，如 idle、busy、offline；为空则保留已有备注"`
 }
 
 type PingPresenceOutput struct {
@@ -1890,6 +1892,10 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Name:        "ping_presence",
 			Description: "登记或刷新当前 Agent 的在线状态（claim / heartbeat / complete 也会自动刷新；空闲时定期 ping 即可保持 alive）",
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in PingPresenceInput) (*mcp.CallToolResult, PingPresenceOutput, error) {
+			in.AgentID = agentIDForClient(c)
+			in.OwnerID = ownerIDForClient(c)
+			if in.OwnerID == "*" { in.OwnerID = "" }
+			in.ClientID = clientIDForClient(c)
 			out, err := forward[PingPresenceInput, PingPresenceOutput](ctx, b, "ping_presence", in)
 			return nil, out, err
 		})

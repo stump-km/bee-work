@@ -14,6 +14,7 @@ import (
 func TestAuthenticatedFrontDoorRequestReachesBusWithRegistryIdentity(t *testing.T) {
 	var receivedPost PostTaskInput
 	var receivedCancel CancelTaskInput
+	var receivedPing PingPresenceInput
 
 	busMCP := mcp.NewServer(&mcp.Implementation{Name: "bus-test", Version: "test"}, nil)
 	mcp.AddTool(busMCP, &mcp.Tool{Name: "post_task"}, func(ctx context.Context, req *mcp.CallToolRequest, in PostTaskInput) (*mcp.CallToolResult, PostTaskOutput, error) {
@@ -23,6 +24,10 @@ func TestAuthenticatedFrontDoorRequestReachesBusWithRegistryIdentity(t *testing.
 	mcp.AddTool(busMCP, &mcp.Tool{Name: "cancel_task"}, func(ctx context.Context, req *mcp.CallToolRequest, in CancelTaskInput) (*mcp.CallToolResult, CancelTaskOutput, error) {
 		receivedCancel = in
 		return nil, CancelTaskOutput{ID: in.TaskID, Status: "cancelled"}, nil
+	})
+	mcp.AddTool(busMCP, &mcp.Tool{Name: "ping_presence"}, func(ctx context.Context, req *mcp.CallToolRequest, in PingPresenceInput) (*mcp.CallToolResult, PingPresenceOutput, error) {
+		receivedPing = in
+		return nil, PingPresenceOutput{AgentID: in.AgentID, LastSeen: "2026-12-04T00:00:00Z"}, nil
 	})
 	busHandler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server { return busMCP }, nil)
 	busHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -38,12 +43,12 @@ func TestAuthenticatedFrontDoorRequestReachesBusWithRegistryIdentity(t *testing.
 	if err := registry.Upsert(Client{
 		Name: "owner-console", ClientID: "client-real", OwnerID: "owner-real",
 		TokenHash: hashToken("owner-token"), Role: "commander",
-		AllowedTools: []string{"post_task", "cancel_task"},
+		AllowedTools: []string{"post_task", "cancel_task", "ping_presence"},
 	}); err != nil { t.Fatal(err) }
 	if err := registry.Upsert(Client{
 		Name: "worker-client", ClientID: "worker-client", AgentID: "worker-1",
 		TokenHash: hashToken("worker-token"), Role: "researcher",
-		AllowedTools: []string{"cancel_task"},
+		AllowedTools: []string{"cancel_task", "ping_presence"},
 	}); err != nil { t.Fatal(err) }
 
 	audit, err := NewAudit(filepath.Join(t.TempDir(), "audit.log"))
@@ -92,6 +97,14 @@ func TestAuthenticatedFrontDoorRequestReachesBusWithRegistryIdentity(t *testing.
 	if cancelResult.IsError { t.Fatalf("cancel_task returned MCP error: %#v", cancelResult.Content) }
 	if receivedCancel.OwnerID != "owner-real" || receivedCancel.TaskID != "task-0001" {
 		t.Fatalf("Bus received untrusted cancellation identity: %#v", receivedCancel)
+	}
+
+	pingResult, err := ownerSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "ping_presence", Arguments: map[string]any{"agent_id": "spoofed-agent", "owner_id": "spoofed-owner", "client_id": "spoofed-client", "role": "commander"},
+	})
+	if err != nil || pingResult.IsError { t.Fatalf("authenticated ping_presence failed: err=%v result=%#v", err, pingResult) }
+	if receivedPing.AgentID != "client-real" || receivedPing.OwnerID != "owner-real" || receivedPing.ClientID != "client-real" {
+		t.Fatalf("Bus received untrusted presence identity: %#v", receivedPing)
 	}
 
 	workerSession := connect("worker-token")

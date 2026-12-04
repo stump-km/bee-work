@@ -125,6 +125,20 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		last_seen TEXT NOT NULL
 	);
 
+	-- Tenant-scoped roster: one agent may be visible to multiple Owners,
+	-- but each Owner sees only agents that have touched its tasks.
+	CREATE TABLE IF NOT EXISTS owner_agent_presence (
+		agent_id TEXT NOT NULL,
+		owner_id TEXT NOT NULL DEFAULT '',
+		client_id TEXT NOT NULL DEFAULT '',
+		role TEXT NOT NULL DEFAULT '',
+		note TEXT NOT NULL DEFAULT '',
+		last_seen TEXT NOT NULL,
+		PRIMARY KEY(agent_id, owner_id, client_id)
+	);
+	CREATE INDEX IF NOT EXISTS idx_owner_agent_presence_owner ON owner_agent_presence(owner_id, agent_id);
+	CREATE INDEX IF NOT EXISTS idx_owner_agent_presence_client ON owner_agent_presence(client_id, agent_id);
+
 	CREATE INDEX IF NOT EXISTS idx_tasks_claim ON tasks(status, target_role, seq);
 	`
 	if _, err := db.Exec(schema); err != nil {
@@ -223,7 +237,7 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 	}
 
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_task_events_owner ON task_events(owner_id, event_id)`); err != nil { _ = db.Close(); return nil, err }
-	if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?), (2, ?)`, formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC())); err != nil {
+	if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?), (2, ?), (3, ?)`, formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC())); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("record schema migration: %w", err)
 	}
@@ -424,6 +438,69 @@ func (s *BusStore) listPresenceLocked(ctx context.Context, now time.Time) ([]Age
 	return out, nil
 }
 
+// touchOwnerPresenceLocked records an Agent under the task's trusted tenant
+// identity. The global agents table remains the internal/admin roster.
+func (s *BusStore) touchOwnerPresenceLocked(ctx context.Context, agentID, ownerID, clientID, role, note string, now time.Time) error {
+	if strings.TrimSpace(agentID) == "" || (strings.TrimSpace(ownerID) == "" && strings.TrimSpace(clientID) == "") {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO owner_agent_presence(agent_id, owner_id, client_id, role, note, last_seen)
+		VALUES(?, ?, ?, ?, ?, ?)
+		ON CONFLICT(agent_id, owner_id, client_id) DO UPDATE SET
+			role=CASE WHEN excluded.role!='' THEN excluded.role ELSE owner_agent_presence.role END,
+			note=CASE WHEN excluded.note!='' THEN excluded.note ELSE owner_agent_presence.note END,
+			last_seen=excluded.last_seen
+	`, strings.TrimSpace(agentID), strings.TrimSpace(ownerID), strings.TrimSpace(clientID), strings.TrimSpace(role), strings.TrimSpace(note), formatUTC(now))
+	return err
+}
+
+func (s *BusStore) listOwnerPresenceLocked(ctx context.Context, now time.Time, ownerID, clientID string) ([]AgentPresence, error) {
+	query := `
+		SELECT p.agent_id, p.role, p.note, p.last_seen, 0
+		FROM owner_agent_presence p
+		WHERE (? != '' AND p.owner_id=?) OR (? = '' AND ? != '' AND p.client_id=?)
+		ORDER BY p.agent_id ASC, p.last_seen DESC
+	`
+	busy := make(map[string]bool)
+	busyRows, err := s.db.QueryContext(ctx, `
+		SELECT DISTINCT claimed_by FROM tasks
+		WHERE status='in_progress' AND claimed_by!='' AND lease_expires!='' AND lease_expires>?
+		  AND ((? != '' AND owner_id=?) OR (? = '' AND ? != '' AND client_id=?))
+	`, formatUTC(now), ownerID, ownerID, ownerID, clientID, clientID)
+	if err != nil { return nil, err }
+	for busyRows.Next() {
+		var id string
+		if err := busyRows.Scan(&id); err != nil { _ = busyRows.Close(); return nil, err }
+		busy[id] = true
+	}
+	if err := busyRows.Err(); err != nil { _ = busyRows.Close(); return nil, err }
+	_ = busyRows.Close()
+	rows, err := s.db.QueryContext(ctx, query, ownerID, ownerID, ownerID, clientID, clientID)
+	if err != nil { return nil, err }
+	defer rows.Close()
+	out := make([]AgentPresence, 0)
+	seen := make(map[string]bool)
+	for rows.Next() {
+		var a AgentPresence
+		if err := rows.Scan(&a.AgentID, &a.Role, &a.Note, &a.LastSeen, &a.EmptyStrikes); err != nil { return nil, err }
+		if seen[a.AgentID] { continue }
+		seen[a.AgentID] = true
+		a.Tier = "registered"
+		if ts, parseErr := time.Parse(time.RFC3339Nano, a.LastSeen); parseErr == nil {
+			age := now.Sub(ts)
+			a.Alive = age <= s.presenceTTL
+			switch {
+			case age <= s.presenceTTL && !busy[a.AgentID]: a.Tier = "available"
+			case age <= 30*time.Minute: a.Tier = "recently_active"
+			}
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil { return nil, err }
+	return out, nil
+}
+
 // --- Tool I/O Schemas ---
 
 type PostTaskInput struct {
@@ -505,9 +582,11 @@ type GetArtifactOutput struct {
 }
 
 type PingPresenceInput struct {
-	AgentID string `json:"agent_id" jsonschema:"当前 Agent 唯一实例 ID"`
-	Role    string `json:"role,omitempty" jsonschema:"可选：当前 Agent 承担的角色；为空则保留已登记的角色"`
-	Note    string `json:"note,omitempty" jsonschema:"可选：状态备注，如 idle、busy、offline；为空则保留已有备注"`
+	AgentID  string `json:"agent_id" jsonschema:"当前 Agent 唯一实例 ID"`
+	OwnerID  string `json:"owner_id,omitempty" jsonschema:"由 Front Door 注入的可信 Owner ID"`
+	ClientID string `json:"client_id,omitempty" jsonschema:"由 Front Door 注入的可信 Client ID"`
+	Role     string `json:"role,omitempty" jsonschema:"可选：当前 Agent 承担的角色；为空则保留已登记的角色"`
+	Note     string `json:"note,omitempty" jsonschema:"可选：状态备注，如 idle、busy、offline；为空则保留已有备注"`
 }
 
 type PingPresenceOutput struct {
@@ -645,10 +724,12 @@ func (s *BusStore) snapshotForIdentityLocked(ctx context.Context, ownerID, clien
         if err == nil && taskIDs[taskID] { keys = append(keys, key) }
     }
     snap.ArtifactKeys = keys
-    // Presence is a team-wide operational view. Do not leak the roster through
-    // a tenant-scoped task-board query; a dedicated authorized roster API can
-    // expose it later.
-    snap.Agents = []AgentPresence{}
+    // Tenant clients receive only agents that have interacted with this
+    // Owner's tasks (or this Client's tasks when no Owner binding exists).
+    agents, err := s.listOwnerPresenceLocked(ctx, s.currentTime(), ownerID, clientID)
+    if err != nil { return BusStateSnapshot{}, err }
+    if agents == nil { agents = []AgentPresence{} }
+    snap.Agents = agents
     return snap, nil
 }
 
@@ -808,8 +889,9 @@ func buildServer(store *BusStore) *mcp.Server {
 		t.LastError = ""
 		t.UpdatedAt = nowStr
 
-		// Claiming is proof of life: refresh the claimer's presence row.
+		// Claiming is proof of life: refresh global and task-tenant presence.
 		_ = store.touchPresenceLocked(ctx, agentID, role, "", now)
+		_ = store.touchOwnerPresenceLocked(ctx, agentID, t.OwnerID, t.ClientID, role, "", now)
 
 		return nil, ClaimTaskOutput{
 			Found: true,
@@ -860,12 +942,13 @@ func buildServer(store *BusStore) *mcp.Server {
 			return nil, HeartbeatTaskOutput{}, fmt.Errorf("active task %q not owned by %q", taskID, agentID)
 		}
 
-		// A heartbeat renews presence as well as the lease.
+		// A heartbeat renews global presence and the task's tenant roster.
 		_ = store.touchPresenceLocked(ctx, agentID, "", "", now)
-
-		if err := store.db.QueryRowContext(ctx, `SELECT lease_expires FROM tasks WHERE id=?`, taskID).Scan(&leaseExp); err != nil {
+		var ownerID, clientID string
+		if err := store.db.QueryRowContext(ctx, `SELECT lease_expires, owner_id, client_id FROM tasks WHERE id=?`, taskID).Scan(&leaseExp, &ownerID, &clientID); err != nil {
 			return nil, HeartbeatTaskOutput{}, err
 		}
+		_ = store.touchOwnerPresenceLocked(ctx, agentID, ownerID, clientID, "", "", now)
 		return nil, HeartbeatTaskOutput{
 			TaskID:       taskID,
 			LeaseExpires: leaseExp,
@@ -955,8 +1038,10 @@ func buildServer(store *BusStore) *mcp.Server {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,owner_id,client_id,session_id,claim_generation,reason_code,occurred_at,details) VALUES(?,?,?,?,?,?,?,?,?,?)`, taskID, status, agentID, ownerID, clientID, sessionID, generationToken, map[bool]string{true: "worker_reported_failure", false: "task_completed"}[in.Failed], nowStr, "task terminal transition"); err != nil { return nil, CompleteTaskOutput{}, err }
 		if _, err := tx.ExecContext(ctx, `INSERT INTO completion_receipts(idempotency_key,task_id,claim_generation,actor_id,status,artifact_key,created_at) VALUES(?,?,?,?,?,?,?)`, idempotencyKey, taskID, generationToken, agentID, status, artKey, nowStr); err != nil { return nil, CompleteTaskOutput{}, err }
 		if err := tx.Commit(); err != nil { return nil, CompleteTaskOutput{}, err }
-		// Completing a task is also proof of life.
-		_ = store.touchPresenceLocked(ctx, agentID, "", "", store.currentTime())
+		// Completing a task is also proof of life for its tenant roster.
+		now = store.currentTime()
+		_ = store.touchPresenceLocked(ctx, agentID, "", "", now)
+		_ = store.touchOwnerPresenceLocked(ctx, agentID, ownerID, clientID, "", "", now)
 
 		return nil, CompleteTaskOutput{
 			ID:          taskID,
@@ -1065,6 +1150,9 @@ func buildServer(store *BusStore) *mcp.Server {
 
 		now := store.currentTime()
 		if err := store.touchPresenceLocked(ctx, agentID, strings.TrimSpace(in.Role), strings.TrimSpace(in.Note), now); err != nil {
+			return nil, PingPresenceOutput{}, err
+		}
+		if err := store.touchOwnerPresenceLocked(ctx, agentID, in.OwnerID, in.ClientID, strings.TrimSpace(in.Role), strings.TrimSpace(in.Note), now); err != nil {
 			return nil, PingPresenceOutput{}, err
 		}
 
