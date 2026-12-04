@@ -202,6 +202,10 @@ func (s *BusStore) createTeamRequest(ctx context.Context, in CreateTeamRequestIn
 	in.DispatchMode = strings.ToLower(strings.TrimSpace(in.DispatchMode))
 	in.CoordinatorID = strings.TrimSpace(in.CoordinatorID)
 	in.CreatedBy = strings.TrimSpace(in.CreatedBy)
+	in.IdempotencyKey = strings.TrimSpace(in.IdempotencyKey)
+	in.RequestHash = strings.TrimSpace(in.RequestHash)
+	in.SuccessPolicy = strings.ToLower(strings.TrimSpace(in.SuccessPolicy))
+	in.DeadlineAt = strings.TrimSpace(in.DeadlineAt)
 	if in.OwnerID == "" {
 		return TeamRequestRecord{}, nil, errors.New("owner_id is required")
 	}
@@ -229,6 +233,33 @@ func (s *BusStore) createTeamRequest(ctx context.Context, in CreateTeamRequestIn
 		}
 		seen[in.Recipients[i].AgentID] = true
 	}
+	if in.IdempotencyKey != "" {
+		if in.RequestHash == "" { return TeamRequestRecord{}, nil, errors.New("request_hash is required with idempotency_key") }
+		if in.WakeTimeoutSeconds <= 0 || in.ClaimTimeoutSeconds <= 0 || in.RunTimeoutSeconds <= 0 {
+			return TeamRequestRecord{}, nil, errors.New("wake, claim, and run timeouts must be explicitly positive")
+		}
+		if in.WakeTimeoutSeconds > 604800 || in.ClaimTimeoutSeconds > 604800 || in.RunTimeoutSeconds > 604800 {
+			return TeamRequestRecord{}, nil, errors.New("team phase timeout exceeds the seven-day limit")
+		}
+		switch in.SuccessPolicy {
+		case "all": in.Quorum = len(in.Recipients)
+		case "best_effort": in.Quorum = 1
+		case "quorum":
+			if in.Quorum < 1 || in.Quorum > len(in.Recipients) { return TeamRequestRecord{}, nil, errors.New("quorum must be between 1 and the audience size") }
+		default: return TeamRequestRecord{}, nil, errors.New("success_policy must be all, quorum, or best_effort")
+		}
+		if in.RequireSynthesis { return TeamRequestRecord{}, nil, errors.New("required synthesis is deferred to Team M4") }
+		if in.DeadlineAt != "" {
+			deadline, err := time.Parse(time.RFC3339Nano, in.DeadlineAt)
+			if err != nil { return TeamRequestRecord{}, nil, errors.New("deadline_at must be RFC3339") }
+			if !deadline.After(safeNowUTC()) { return TeamRequestRecord{}, nil, errors.New("deadline_at must be in the future") }
+			in.DeadlineAt = formatUTC(deadline)
+		}
+		if in.ResponsePolicy == "" {
+			policy, _ := json.Marshal(TeamResponsePolicy{WakeTimeoutSeconds:in.WakeTimeoutSeconds,ClaimTimeoutSeconds:in.ClaimTimeoutSeconds,RunTimeoutSeconds:in.RunTimeoutSeconds,DeadlineAt:in.DeadlineAt,SuccessPolicy:in.SuccessPolicy,Quorum:in.Quorum,RequireSynthesis:in.RequireSynthesis})
+			in.ResponsePolicy = string(policy)
+		}
+	}
 	if in.ResponsePolicy == "" {
 		in.ResponsePolicy = "{}"
 	}
@@ -254,11 +285,31 @@ func (s *BusStore) createTeamRequest(ctx context.Context, in CreateTeamRequestIn
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if in.IdempotencyKey != "" {
+		var existingID, existingHash string
+		err := tx.QueryRowContext(ctx, `SELECT id, request_hash FROM team_requests WHERE owner_id=? AND client_id=? AND session_id=? AND idempotency_key=?`,
+			in.OwnerID,in.ClientID,in.SessionID,in.IdempotencyKey).Scan(&existingID,&existingHash)
+		if err == nil {
+			if existingHash != in.RequestHash { return TeamRequestRecord{},nil,errors.New("idempotency key was already used for a different request") }
+			parent, deliveries, loadErr := loadTeamRequestForCommandTx(ctx,tx,existingID)
+			return parent,deliveries,loadErr
+		}
+		if !errors.Is(err,sql.ErrNoRows) { return TeamRequestRecord{},nil,err }
+	}
+	wakeDeadlineAt := ""
+	if in.IdempotencyKey != "" {
+		wakeDeadline := now.Add(time.Duration(in.WakeTimeoutSeconds)*time.Second)
+		if in.DeadlineAt != "" { if overall, parseErr := time.Parse(time.RFC3339Nano,in.DeadlineAt); parseErr == nil && overall.Before(wakeDeadline) { wakeDeadline=overall } }
+		wakeDeadlineAt = formatUTC(wakeDeadline)
+	}
 	parentRes, err := tx.ExecContext(ctx, `
 		INSERT INTO team_requests
-		(id, owner_id, client_id, session_id, instruction, dispatch_mode, audience_snapshot, coordinator_id, response_policy, status, created_by, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)
-	`, fmt.Sprintf("tmp-team-%d", now.UnixNano()), in.OwnerID, in.ClientID, in.SessionID, in.Instruction, in.DispatchMode, string(audienceJSON), in.CoordinatorID, in.ResponsePolicy, in.CreatedBy, nowStr, nowStr)
+		(id, owner_id, client_id, session_id, instruction, dispatch_mode, audience_snapshot, coordinator_id, response_policy,
+		 idempotency_key, request_hash, wake_timeout_seconds, claim_timeout_seconds, run_timeout_seconds, deadline_at,
+		 success_policy, quorum, require_synthesis, status, created_by, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)
+	`, fmt.Sprintf("tmp-team-%d", now.UnixNano()), in.OwnerID, in.ClientID, in.SessionID, in.Instruction, in.DispatchMode, string(audienceJSON), in.CoordinatorID, in.ResponsePolicy,
+		in.IdempotencyKey,in.RequestHash,in.WakeTimeoutSeconds,in.ClaimTimeoutSeconds,in.RunTimeoutSeconds,in.DeadlineAt,in.SuccessPolicy,in.Quorum,in.RequireSynthesis,in.CreatedBy,nowStr,nowStr)
 	if err != nil {
 		return TeamRequestRecord{}, nil, err
 	}
@@ -277,11 +328,15 @@ func (s *BusStore) createTeamRequest(ctx context.Context, in CreateTeamRequestIn
 	}
 	deliveries := make([]TeamDeliveryRecord, 0, len(in.Recipients))
 	for i, recipient := range in.Recipients {
+		initialState := "queued"
+		wakeRequestedAt := ""
+		if in.IdempotencyKey != "" { initialState = "wake_pending"; wakeRequestedAt = nowStr }
 		deliveryRes, err := tx.ExecContext(ctx, `
 			INSERT INTO team_deliveries
-			(id, parent_request_id, participant_id, role_snapshot, child_task_id, state, result_ref, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, 'queued', '', ?, ?)
-		`, fmt.Sprintf("tmp-delivery-%d-%d", parentSeq, i), parentID, recipient.AgentID, recipient.Role, fmt.Sprintf("tmp-child-%d-%d", parentSeq, i), nowStr, nowStr)
+			(id, parent_request_id, participant_id, role_snapshot, child_task_id, state, result_ref,
+			 wake_requested_at, wake_deadline_at, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
+		`, fmt.Sprintf("tmp-delivery-%d-%d", parentSeq, i), parentID, recipient.AgentID, recipient.Role, fmt.Sprintf("tmp-child-%d-%d", parentSeq, i), initialState, wakeRequestedAt, wakeDeadlineAt, nowStr, nowStr)
 		if err != nil {
 			return TeamRequestRecord{}, nil, err
 		}
@@ -294,12 +349,14 @@ func (s *BusStore) createTeamRequest(ctx context.Context, in CreateTeamRequestIn
 			return TeamRequestRecord{}, nil, err
 		}
 
+		artifactKey := ""
+		if in.IdempotencyKey != "" { artifactKey = "team/" + parentID + "/" + deliveryID }
 		taskRes, err := tx.ExecContext(ctx, `
 			INSERT INTO tasks
 			(id, session_id, owner_id, client_id, title, target_role, payload, created_by, status, artifact_key,
 			 routing_kind, recipient_agent_id, parent_request_id, delivery_id, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', 'participant', ?, ?, ?, ?)
-		`, fmt.Sprintf("tmp-team-task-%d-%d", parentSeq, i), in.SessionID, in.OwnerID, in.ClientID, title, recipient.Role, in.Instruction, in.CreatedBy, recipient.AgentID, parentID, deliveryID, nowStr)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 'participant', ?, ?, ?, ?)
+		`, fmt.Sprintf("tmp-team-task-%d-%d", parentSeq, i), in.SessionID, in.OwnerID, in.ClientID, title, recipient.Role, in.Instruction, in.CreatedBy, artifactKey, recipient.AgentID, parentID, deliveryID, nowStr)
 		if err != nil {
 			return TeamRequestRecord{}, nil, err
 		}
@@ -323,7 +380,8 @@ func (s *BusStore) createTeamRequest(ctx context.Context, in CreateTeamRequestIn
 		}
 		deliveries = append(deliveries, TeamDeliveryRecord{
 			ID: deliveryID, ParentRequestID: parentID, ParticipantID: recipient.AgentID,
-			RoleSnapshot: recipient.Role, ChildTaskID: taskID, State: "queued",
+			RoleSnapshot: recipient.Role, ChildTaskID: taskID, State: initialState,
+			ResultRef: artifactKey, WakeRequestedAt: wakeRequestedAt, WakeDeadlineAt: wakeDeadlineAt,
 			CreatedAt: nowStr, UpdatedAt: nowStr,
 		})
 	}
@@ -333,8 +391,10 @@ func (s *BusStore) createTeamRequest(ctx context.Context, in CreateTeamRequestIn
 	return TeamRequestRecord{
 		ID: parentID, OwnerID: in.OwnerID, ClientID: in.ClientID, SessionID: in.SessionID,
 		Instruction: in.Instruction, DispatchMode: in.DispatchMode, AudienceSnapshot: in.Recipients,
-		CoordinatorID: in.CoordinatorID, ResponsePolicy: in.ResponsePolicy, Status: "running",
-		CreatedBy: in.CreatedBy, CreatedAt: nowStr, UpdatedAt: nowStr,
+		CoordinatorID: in.CoordinatorID, ResponsePolicy: in.ResponsePolicy, IdempotencyKey: in.IdempotencyKey,
+		WakeTimeoutSeconds:in.WakeTimeoutSeconds,ClaimTimeoutSeconds:in.ClaimTimeoutSeconds,RunTimeoutSeconds:in.RunTimeoutSeconds,
+		DeadlineAt:in.DeadlineAt,SuccessPolicy:in.SuccessPolicy,Quorum:in.Quorum,RequireSynthesis:in.RequireSynthesis,
+		Status: "running", CreatedBy: in.CreatedBy, CreatedAt: nowStr, UpdatedAt: nowStr,
 	}, deliveries, nil
 }
 
