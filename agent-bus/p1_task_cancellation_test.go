@@ -19,6 +19,15 @@ func TestCancelPendingTaskIsOwnerScopedAndIdempotent(t *testing.T) {
 		"task_id": posted.ID, "owner_id": "owner-b",
 	}); err == nil { t.Fatal("foreign owner cancelled task") }
 
+	var preStatus string
+	var preGeneration int64
+	var preEvents int
+	if err := store.db.QueryRow(`SELECT status, claim_generation FROM tasks WHERE id=?`, posted.ID).Scan(&preStatus, &preGeneration); err != nil { t.Fatal(err) }
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM task_events WHERE task_id=? AND event_type='cancelled'`, posted.ID).Scan(&preEvents); err != nil { t.Fatal(err) }
+	if preStatus != "pending" || preGeneration != 0 || preEvents != 0 {
+		t.Fatalf("unauthorized cancellation had side effects: status=%s generation=%d events=%d", preStatus, preGeneration, preEvents)
+	}
+
 	cancelled, err := callBusTool[CancelTaskOutput](t, owner, "cancel_task", map[string]any{
 		"task_id": posted.ID, "owner_id": "owner-a",
 	})
