@@ -725,10 +725,12 @@ func (s *BusStore) snapshotForIdentityLocked(ctx context.Context, ownerID, clien
         if err == nil && taskIDs[taskID] { keys = append(keys, key) }
     }
     snap.ArtifactKeys = keys
-    // Presence is a team-wide operational view. Do not leak the roster through
-    // a tenant-scoped task-board query; a dedicated authorized roster API can
-    // expose it later.
-    snap.Agents = []AgentPresence{}
+    // Tenant clients receive only agents that have interacted with this
+    // Owner's tasks (or this Client's tasks when no Owner binding exists).
+    agents, err := s.listOwnerPresenceLocked(ctx, s.currentTime(), ownerID, clientID)
+    if err != nil { return BusStateSnapshot{}, err }
+    if agents == nil { agents = []AgentPresence{} }
+    snap.Agents = agents
     return snap, nil
 }
 
