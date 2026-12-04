@@ -33,7 +33,7 @@ WEB_CODE="$(tr -d '\r\n' < "$DATA_DIR/web-code")"
 if [[ ! -f "$DATA_DIR/local-owner.token" ]]; then
   (cd "$ROOT/front-door" && go run . gatectl add local-owner \
     --role commander \
-    --tools post_task,bus_state,get_artifact \
+    --tools post_task,bus_state,get_artifact,team_command,team_status \
     --resources bus://state \
     --registry "$DATA_DIR/clients.json" \
     --token-dir "$DATA_DIR")
@@ -48,7 +48,7 @@ if [[ ! -f "$DATA_DIR/local-chat-gateway.token" ]]; then
 fi
 if [[ ! -f "$DATA_DIR/local-test-worker.token" ]]; then
   (cd "$ROOT/front-door" && go run . gatectl add local-test-worker \
-    --role deepseek --agent-id local-test-worker \
+    --role deepseek --agent-id local-test-worker --owner-id local-owner \
     --tools claim_next_task,heartbeat_task,complete_task,ping_presence \
     --registry "$DATA_DIR/clients.json" \
     --token-dir "$DATA_DIR")

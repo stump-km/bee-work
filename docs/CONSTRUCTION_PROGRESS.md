@@ -67,18 +67,28 @@ This file tracks implementation against the bee-work construction handbook. A ph
 
 ## P3 — Team Orchestrator M0/M1: data model and recipient-aware routing
 
-**Status: M0/M1 implemented; acceptance is covered by PR #36 and its CI run.**
+**Status: accepted and merged in PR #36 (commit `9988d00`).**
 
-- Added schema version 4 with durable `team_requests` and `team_deliveries` tables, owner/session binding, dispatch mode, immutable audience snapshot, coordinator reference, response-policy JSON, lifecycle status, and per-recipient result reference.
+- Added schema version 4 with durable `team_requests` and `team_deliveries` tables, owner/client-session binding, dispatch mode, immutable audience snapshot, coordinator reference, response-policy JSON, lifecycle status, and per-recipient result reference.
 - Added task routing metadata: `routing_kind`, `recipient_agent_id`, `parent_request_id`, and `delivery_id`. Existing and migrated tasks default to `role_queue`.
 - Added an internal transactional fan-out primitive. It creates one parent request, one delivery, one independently claimable child task, and one creation event per recipient in a single SQLite transaction. Empty, duplicate, malformed, or cardinality-invalid audiences are rejected.
 - Extended claim selection so `participant` tasks require both the exact `agent_id` and the role snapshot. The conditional update repeats the same recipient/role predicate to preserve the invariant under concurrent claim attempts.
-- Added tests for three-recipient broadcast, per-agent claim isolation, legacy role-queue compatibility, legacy database migration, invalid audiences, and full rollback after an injected delivery insert failure.
+- Tests cover three-recipient broadcast, per-agent claim isolation, wrong-agent and wrong-role rejection, legacy role-queue migration and claim compatibility, invalid audiences, and rollback after a late task-event insert failure.
 
-**M0/M1 boundary:** no owner-facing `team_command`, `team_status`, `team_result`, or `team_cancel` tools are exposed yet. Audience resolution, wake tracking, parent-state aggregation, coordinator synthesis, retries, and UI remain out of scope for this stage.
+## P4 — Team Orchestrator M2: owner command and status surface
 
-## P4–P6 — Team M2/M3, Team M4/M5, and operations
+**Status: implemented in PR #39; CI acceptance pending final merge.**
+
+- Front Door exposes `team_command` and `team_status` only to Commander clients with a bound Owner ID. Worker roles remain denied even if their allowlist is misconfigured.
+- Owner ID and Client ID are injected from the registry. The team session scope is derived as `mcp-client:<client_id>`; caller-supplied identity and session fields are ignored. Parent reads require exact Owner, Client, and session scope.
+- Audience resolution is limited to the current Owner's associated participant roster. Direct dispatch selects one registered Agent; role dispatch selects all matching available/recently-active participants; broadcast selects all such participants. `include_offline=true` explicitly includes stale registered participants; direct assignment can target one registered offline participant.
+- Owner roster output does not expose another Owner's agents, global activity timestamps, or global empty-completion strike counts. Global availability is used only as a coarse selection tier.
+- DeepSeek Worker now refreshes idle presence. The local Worker registry entry is bound to the local Owner so the local team roster can be discovered.
+
+**M2 boundary:** `team_result`, wake deadlines/failure states, delivery transitions on claim/heartbeat/completion, parent aggregation, cancellation, coordinator synthesis, retries, and UI remain unimplemented. M3 is the next acceptance stage.
+
+## P5–P6 — Team M4/M5 and operations
 
 **Status: not started.**
 
-P4 begins only after M0/M1 acceptance. It covers owner-facing team tools, registry-backed audience resolution, wake delivery tracking, and result collection. P5 covers bounded coordinator delegation, synthesis, cancellation, retries, and audit views. P6 covers Worker/Chat recovery, observability, backup/restore, token rotation, and operational runbooks.
+P5 covers bounded coordinator delegation, synthesis, cancellation, retries, and audit views. P6 covers Worker/Chat recovery, observability, backup/restore, token rotation, and operational runbooks.

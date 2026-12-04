@@ -130,6 +130,11 @@ def main():
                     })
                     log("completed", out)
             else:
+                # Idle presence is required for Owner-scoped team roster discovery.
+                # Front Door injects the registry-bound Owner/Agent identity.
+                bus.call("ping_presence", {
+                    "agent_id": AGENT_ID, "role": ROLE, "note": "idle",
+                })
                 time.sleep(5)
         except Exception as e:
             log("loop error:", type(e).__name__, str(e)[:200])
