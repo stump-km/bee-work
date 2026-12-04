@@ -1585,59 +1585,72 @@ func (s *statusWriter) Flush() {
 func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
 type rpcEnvelope struct {
-	Method string `json:"method"`
+	ID     json.RawMessage `json:"id"`
+	Method string          `json:"method"`
 	Params struct {
-		Name string `json:"name"`
-		URI  string `json:"uri"`
+		Name      string                     `json:"name"`
+		URI       string                     `json:"uri"`
+		Arguments map[string]json.RawMessage `json:"arguments"`
 	} `json:"params"`
 }
 
-// rpcMeta extracts only the JSON-RPC method and (for tools/call) the tool
-// name from a request body, then restores the body untouched. It never
-// returns argument values, so it is safe for the audit log.
-func rpcMeta(r *http.Request) (method, tool string) {
-	method = r.Method
-	if r.Method != http.MethodPost || r.Body == nil {
-		return method, ""
-	}
+type rpcAuditMetadata struct {
+	Method      string
+	Tool        string
+	RequestID   string
+	SessionID   string
+	TaskID      string
+	ArtifactKey string
+}
+
+func rawJSONField(fields map[string]json.RawMessage, key string) string {
+	var value string
+	if raw, ok := fields[key]; ok { _ = json.Unmarshal(raw, &value) }
+	return value
+}
+
+// rpcAuditMeta extracts only safe identifiers from JSON-RPC arguments and
+// restores the request body untouched. It never logs task content or secrets.
+func rpcAuditMeta(r *http.Request) rpcAuditMetadata {
+	meta := rpcAuditMetadata{Method: r.Method}
+	if r.Method != http.MethodPost || r.Body == nil { return meta }
 	data, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
 	_ = r.Body.Close()
-	if err != nil {
-		return method, ""
-	}
+	if err != nil { return meta }
 	r.Body = io.NopCloser(bytes.NewReader(data))
 	r.ContentLength = int64(len(data))
 	r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil }
 
 	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 {
-		return method, ""
-	}
+	if len(trimmed) == 0 { return meta }
 	var envs []rpcEnvelope
 	if trimmed[0] == '[' {
-		if err := json.Unmarshal(trimmed, &envs); err != nil || len(envs) == 0 {
-			return method, ""
-		}
+		if err := json.Unmarshal(trimmed, &envs); err != nil || len(envs) == 0 { return meta }
 	} else {
-		var e rpcEnvelope
-		if err := json.Unmarshal(trimmed, &e); err != nil {
-			return method, ""
-		}
-		envs = []rpcEnvelope{e}
+		var envelope rpcEnvelope
+		if err := json.Unmarshal(trimmed, &envelope); err != nil { return meta }
+		envs = []rpcEnvelope{envelope}
 	}
-	for _, e := range envs {
-		if e.Method != "" {
-			m := e.Method
-			t := ""
-			if m == "tools/call" {
-				t = e.Params.Name
-			} else if m == "resources/read" {
-				t = e.Params.URI
-			}
-			return m, t
+	for _, envelope := range envs {
+		if envelope.Method == "" { continue }
+		meta.Method = envelope.Method
+		meta.RequestID = strings.Trim(string(envelope.ID), `"`)
+		if envelope.Method == "tools/call" {
+			meta.Tool = envelope.Params.Name
+			meta.SessionID = rawJSONField(envelope.Params.Arguments, "session_id")
+			meta.TaskID = rawJSONField(envelope.Params.Arguments, "task_id")
+			meta.ArtifactKey = rawJSONField(envelope.Params.Arguments, "artifact_key")
+		} else if envelope.Method == "resources/read" {
+			meta.Tool = envelope.Params.URI
 		}
+		return meta
 	}
-	return method, ""
+	return meta
+}
+
+func rpcMeta(r *http.Request) (method, tool string) {
+	meta := rpcAuditMeta(r)
+	return meta.Method, meta.Tool
 }
 
 func requestToken(r *http.Request) string {
