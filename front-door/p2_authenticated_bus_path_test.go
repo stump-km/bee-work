@@ -136,7 +136,7 @@ func TestAuthenticatedFrontDoorRequestReachesBusWithRegistryIdentity(t *testing.
 
 	// OAuth bearer access is accepted by the same MCP gate and can be
 	// revoked while its MCP session is already established.
-	oauthSession := connect("access-secret")
+	oauthSession := connect(oauthAccess)
 	oauthPost, err := oauthSession.CallTool(ctx, &mcp.CallToolParams{
 		Name: "post_task", Arguments: map[string]any{"title":"oauth task","target_role":"researcher","payload":"OAuth request identity binding"},
 	})
@@ -144,7 +144,7 @@ func TestAuthenticatedFrontDoorRequestReachesBusWithRegistryIdentity(t *testing.
 	if receivedPost.OwnerID != "oauth-owner" || receivedPost.ClientID != "oauth-client-1" || receivedPost.CreatedBy != "registry-owner" {
 		t.Fatalf("OAuth registry identity was not bound: owner=%q client=%q creator=%q", receivedPost.OwnerID, receivedPost.ClientID, receivedPost.CreatedBy)
 	}
-	revokeForm := url.Values{"client_id":{"oauth-client-1"},"client_secret":{"client-secret"},"token":{"access-secret"}}
+	revokeForm := url.Values{"client_id":{"oauth-client-1"},"client_secret":{"client-secret"},"token":{oauthAccess}}
 	revokeResp, err := http.PostForm(gateHTTP.URL+"/revoke", revokeForm)
 	if err != nil { t.Fatalf("OAuth revoke request failed: %v", err) }
 	_ = revokeResp.Body.Close()
