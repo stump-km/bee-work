@@ -32,7 +32,7 @@ func TestFrontDoorAuditNeverRecordsBearerOrRequestPayloadSecrets(t *testing.T) {
 	for _,secret:=range []string{"bearer-secret-value","task-body-secret","spoof-owner"}{
 		if strings.Contains(logged,secret){t.Fatalf("audit log leaked %q: %s",secret,logged)}
 	}
-	for _,safe:=range []string{"owner-client","tools/call","post_task","status=204"}{
+	for _,safe:=range []string{"owner-client","tools/call","post_task","/mcp"}{
 		if !strings.Contains(logged,safe){t.Fatalf("audit log omitted safe metadata %q: %s",safe,logged)}
 	}
 	var event AuditEvent
