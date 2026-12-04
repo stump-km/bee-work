@@ -247,13 +247,13 @@ func (s *BusStore) reclaimExpiredLeasesLocked(ctx context.Context, now time.Time
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil { return err }
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, `SELECT id, claim_generation, claimed_by FROM tasks WHERE status = 'in_progress' AND lease_expires != '' AND lease_expires < ? ORDER BY seq ASC`, nowStr)
+	rows, err := tx.QueryContext(ctx, `SELECT id, claim_generation, claimed_by, owner_id, client_id, session_id FROM tasks WHERE status = 'in_progress' AND lease_expires != '' AND lease_expires < ? ORDER BY seq ASC`, nowStr)
 	if err != nil { return err }
-	type expiredTask struct { id string; generation int64; owner string }
+	type expiredTask struct { id string; generation int64; owner string; ownerID string; clientID string; sessionID string }
 	var expired []expiredTask
 	for rows.Next() {
 		var item expiredTask
-		if err := rows.Scan(&item.id, &item.generation, &item.owner); err != nil { _ = rows.Close(); return err }
+		if err := rows.Scan(&item.id, &item.generation, &item.owner, &item.ownerID, &item.clientID, &item.sessionID); err != nil { _ = rows.Close(); return err }
 		expired = append(expired, item)
 	}
 	if err := rows.Err(); err != nil { _ = rows.Close(); return err }
@@ -264,7 +264,7 @@ func (s *BusStore) reclaimExpiredLeasesLocked(ctx context.Context, now time.Time
 		n, err := res.RowsAffected()
 		if err != nil { return err }
 		if n == 1 {
-			_, err = tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,claim_generation,occurred_at,details) VALUES(?,?,?,?,?,?)`, item.id, "lease_expired", item.owner, item.generation+1, nowStr, "expired lease reclaimed")
+			_, err = tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,owner_id,client_id,session_id,claim_generation,reason_code,occurred_at,details) VALUES(?,?,?,?,?,?,?,?,?,?)`, item.id, "lease_expired", item.owner, item.ownerID, item.clientID, item.sessionID, item.generation+1, "lease_expired", nowStr, "expired lease reclaimed")
 			if err != nil { return err }
 		}
 	}
@@ -833,9 +833,9 @@ func buildServer(store *BusStore) *mcp.Server {
 			return nil, CompleteTaskOutput{ID: taskID, Status: receiptStatus, ArtifactKey: receiptArtifact}, nil
 		}
 		if !errors.Is(receiptErr, sql.ErrNoRows) { return nil, CompleteTaskOutput{}, receiptErr }
-		var existingArtifactKey, statusNow, claimedNow, leaseExpires, ownerID, sessionID string
+		var existingArtifactKey, statusNow, claimedNow, leaseExpires, ownerID, clientID, sessionID string
 		var generation int64
-		err := store.db.QueryRowContext(ctx, `SELECT artifact_key, status, claimed_by, claim_generation, lease_expires, owner_id, session_id FROM tasks WHERE id = ?`, taskID).Scan(&existingArtifactKey, &statusNow, &claimedNow, &generation, &leaseExpires, &ownerID, &sessionID)
+		err := store.db.QueryRowContext(ctx, `SELECT artifact_key, status, claimed_by, claim_generation, lease_expires, owner_id, client_id, session_id FROM tasks WHERE id = ?`, taskID).Scan(&existingArtifactKey, &statusNow, &claimedNow, &generation, &leaseExpires, &ownerID, &clientID, &sessionID)
 		if errors.Is(err, sql.ErrNoRows) { return nil, CompleteTaskOutput{}, fmt.Errorf("task %q not found", taskID) }
 		if err != nil { return nil, CompleteTaskOutput{}, err }
 		if statusNow != "in_progress" || claimedNow != agentID || generation != generationToken {
