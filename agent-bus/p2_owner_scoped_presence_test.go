@@ -1,8 +1,7 @@
 package main
 
 import (
-	"testing"\n\t"github.com/modelcontextprotocol/go-sdk/mcp"
-	"time"
+	"testing"\n\t"time"\n\n\t"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestBusStateReturnsOnlyOwnerScopedAgentPresence(t *testing.T) {
