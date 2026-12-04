@@ -267,8 +267,8 @@ func (s *BusStore) ownerRoster(ctx context.Context, ownerID string) ([]AgentPres
 			// lease must not be advertised as available to this Owner.
 			ownerRows[i].Tier = item.Tier
 			ownerRows[i].Alive = item.Alive
-			ownerRows[i].LastSeen = item.LastSeen
-			ownerRows[i].EmptyStrikes = item.EmptyStrikes
+			// Keep tenant-specific LastSeen and strike counters private. Only
+			// the coarse global availability tier is needed for audience selection.
 		} else {
 			ownerRows[i].Tier = "registered"
 			ownerRows[i].Alive = false
