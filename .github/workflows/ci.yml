@@ -53,6 +53,104 @@ jobs:
       - name: Check shell scripts
         run: bash -n scripts/dev-up.sh scripts/dev-down.sh
 
+  snapshot-benchmark:
+    name: Tenant snapshot before/after benchmark
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: agent-bus/go.mod
+          cache: true
+          cache-dependency-path: agent-bus/go.sum
+      - name: Benchmark base and PR code on the same runner
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          git worktree add --detach /tmp/bee-work-base "$BASE_SHA"
+          cp agent-bus/snapshot_performance_test.go /tmp/bee-work-base/agent-bus/
+          (cd /tmp/bee-work-base/agent-bus && go test -run '^    name: Local stack end-to-end smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Start local stack
+        run: make dev-up
+      - name: Verify login, dispatch, worker completion, and result polling
+        run: python scripts/dev-smoke-test.py
+      - name: Stop local stack
+        if: always()
+        run: make dev-down
+ -bench '^BenchmarkSnapshotForIdentity    name: Local stack end-to-end smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Start local stack
+        run: make dev-up
+      - name: Verify login, dispatch, worker completion, and result polling
+        run: python scripts/dev-smoke-test.py
+      - name: Stop local stack
+        if: always()
+        run: make dev-down
+ -benchmem -benchtime=3x -count=5) | tee /tmp/base-bench.txt
+          (cd agent-bus && go test -run '^    name: Local stack end-to-end smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Start local stack
+        run: make dev-up
+      - name: Verify login, dispatch, worker completion, and result polling
+        run: python scripts/dev-smoke-test.py
+      - name: Stop local stack
+        if: always()
+        run: make dev-down
+ -bench '^BenchmarkSnapshotForIdentity    name: Local stack end-to-end smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Start local stack
+        run: make dev-up
+      - name: Verify login, dispatch, worker completion, and result polling
+        run: python scripts/dev-smoke-test.py
+      - name: Stop local stack
+        if: always()
+        run: make dev-down
+ -benchmem -benchtime=3x -count=5) | tee /tmp/head-bench.txt
+          base_ns="$(grep '^BenchmarkSnapshotForIdentity-' /tmp/base-bench.txt | awk '{print $(NF-2)}' | sort -n | sed -n '3p')"
+          head_ns="$(grep '^BenchmarkSnapshotForIdentity-' /tmp/head-bench.txt | awk '{print $(NF-2)}' | sort -n | sed -n '3p')"
+          if [ -z "$base_ns" ] || [ -z "$head_ns" ]; then
+            echo "Could not extract benchmark medians"
+            exit 1
+          fi
+          awk -v base="$base_ns" -v head="$head_ns" 'BEGIN { printf "Median snapshot speedup: %.2fx (base %.0f ns/op; PR %.0f ns/op)\\n", base/head, base, head }'
+
   dev-smoke:
     name: Local stack end-to-end smoke test
     runs-on: ubuntu-latest
