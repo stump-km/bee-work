@@ -55,6 +55,17 @@ make check
 
 `make check` runs Go formatting validation, tests, vet, builds all three Go modules, and compiles the Python worker. The same checks run in GitHub Actions. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for the validation contract and runtime-secret rules.
 
+For a local end-to-end smoke test (Bus + Front Door + Chat Gateway + deterministic test Worker, with no external LLM dependency):
+
+```sh
+make dev-up
+# open http://127.0.0.1:9000 and use the access code in .dev-data/web-code
+# the owner MCP token is stored in .dev-data/local-owner.token
+make dev-down
+```
+
+The startup script builds the Go services and writes all local databases, logs, tokens, and OAuth state under `.dev-data/`, which is ignored by Git. The test Worker returns a deterministic response so this stack validates task dispatch and result delivery without provider credentials. The shell scripts require Bash (Git Bash or WSL on Windows).
+
 This is the P0 build baseline, not yet a one-command deployment. Do not start the Bus HTTP listener without setting `MCP_BUS_TOKEN` (or `--token`); unauthenticated HTTP startup is rejected. Runtime databases and credentials must be stored outside the source tree.
 
 ## Governance (mode 乙+)
