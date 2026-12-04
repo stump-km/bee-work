@@ -558,9 +558,9 @@ func buildServer(store *BusStore) *mcp.Server {
 		defer func() { _ = tx.Rollback() }()
 
 		res, err := tx.ExecContext(ctx, `
-			INSERT INTO tasks (id, session_id, title, target_role, payload, created_by, status, artifact_key, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-		`, tempID, strings.TrimSpace(in.SessionID), title, role, in.Payload, creator, strings.TrimSpace(in.ArtifactKey), nowStr)
+			INSERT INTO tasks (id, session_id, owner_id, client_id, title, target_role, payload, created_by, status, artifact_key, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+		`, tempID, strings.TrimSpace(in.SessionID), strings.TrimSpace(in.OwnerID), strings.TrimSpace(in.ClientID), title, role, in.Payload, creator, strings.TrimSpace(in.ArtifactKey), nowStr)
 		if err != nil {
 			return nil, PostTaskOutput{}, err
 		}
@@ -610,13 +610,13 @@ func buildServer(store *BusStore) *mcp.Server {
 
 		var t Task
 		err := store.db.QueryRowContext(ctx, `
-			SELECT id, session_id, title, target_role, payload, created_by, claimed_by, status, summary, artifact_key, lease_expires, claim_generation, attempt_count, last_error, updated_at
+			SELECT id, session_id, owner_id, client_id, title, target_role, payload, created_by, claimed_by, status, summary, artifact_key, lease_expires, claim_generation, attempt_count, last_error, updated_at
 			FROM tasks
 			WHERE status = 'pending' AND target_role = ?
 			ORDER BY seq ASC
 			LIMIT 1
 		`, role).Scan(
-			&t.ID, &t.SessionID, &t.Title, &t.TargetRole, &t.Payload,
+			&t.ID, &t.SessionID, &t.OwnerID, &t.ClientID, &t.Title, &t.TargetRole, &t.Payload,
 			&t.CreatedBy, &t.ClaimedBy, &t.Status, &t.Summary,
 			&t.ArtifactKey, &t.LeaseExpires, &t.ClaimGeneration, &t.AttemptCount, &t.LastError, &t.UpdatedAt,
 		)
