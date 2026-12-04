@@ -24,6 +24,8 @@ func TestOAuthRedirectURIValidation(t *testing.T) {
 		{"mailto:attacker@example.com", false},
 		{"https://user:password@client.example/callback", false},
 		{"https://client.example/callback#fragment", false},
+		{"https://client.example/callback#", false},
+		{"https://client.example\\\\@attacker.example/callback", false},
 		{" https://client.example/callback", false},
 		{"", false},
 	}
