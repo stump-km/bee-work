@@ -332,6 +332,7 @@ type Turn struct{ Role, Text string } // "user" / "assistant"
 
 type Job struct {
 	ID, TaskID, Status, Reply string // Status: running / done / failed / timeout
+	SessionID                 string // owner session; never exposed to other sessions
 }
 
 type Gateway struct {
@@ -411,7 +412,7 @@ func (g *Gateway) Submit(sid, text string, done func(Job)) (string, error) {
 		return "", fmt.Errorf("还有任务在处理中，请稍后再发")
 	}
 	g.running[sid]++
-	j := &Job{ID: rid(), Status: "running"}
+	j := &Job{ID: rid(), Status: "running", SessionID: sid}
 	g.jobs[j.ID] = j
 	g.mu.Unlock()
 
@@ -578,12 +579,14 @@ func (w *Web) routes() http.Handler {
 		writeJSON(rw, 200, map[string]string{"job_id": id})
 	})
 	mux.HandleFunc("GET /api/jobs/{id}", func(rw http.ResponseWriter, r *http.Request) {
-		if _, ok := w.sid(r); !ok {
+		sid, ok := w.sid(r)
+		if !ok {
 			writeJSON(rw, 401, map[string]string{"error": "未登录"})
 			return
 		}
 		j := w.g.Job(r.PathValue("id"))
-		if j == nil {
+		if j == nil || j.SessionID != sid {
+			// A foreign job is indistinguishable from a missing job to prevent ID enumeration.
 			writeJSON(rw, 404, map[string]string{"error": "not found"})
 			return
 		}
