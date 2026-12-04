@@ -1095,7 +1095,7 @@ func (g *Gate) handleAuthServerMetadata(w http.ResponseWriter, r *http.Request) 
 }
 
 func validRedirectURI(raw string) bool {
-	if raw == "" || strings.TrimSpace(raw) != raw {
+	if raw == "" || strings.TrimSpace(raw) != raw || strings.Contains(raw, "#") || strings.Contains(raw, "\\") || strings.ContainsAny(raw, "\r\n\t") {
 		return false
 	}
 	u, err := url.Parse(raw)
