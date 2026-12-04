@@ -16,7 +16,7 @@ func TestFrontDoorTeamToolsBindOwnerClientAndSession(t *testing.T) {
 	busMCP := mcp.NewServer(&mcp.Implementation{Name:"team-bus-test",Version:"test"},nil)
 	mcp.AddTool(busMCP,&mcp.Tool{Name:"team_command"},func(ctx context.Context, req *mcp.CallToolRequest, in TeamCommandInput)(*mcp.CallToolResult,TeamCommandOutput,error){
 		receivedCommand=in
-		return nil,TeamCommandOutput{Request:TeamRequestRecord{ID:"team-test",OwnerID:in.OwnerID,ClientID:in.ClientID,SessionID:in.SessionID,Status:"running"}},nil
+		return nil,TeamCommandOutput{Request:TeamRequestRecord{ID:"team-test",OwnerID:in.OwnerID,ClientID:in.ClientID,SessionID:in.SessionID,Status:"running",AudienceSnapshot:[]TeamParticipant{}},Deliveries:[]TeamDeliveryRecord{}},nil
 	})
 	mcp.AddTool(busMCP,&mcp.Tool{Name:"team_status"},func(ctx context.Context, req *mcp.CallToolRequest, in TeamStatusInput)(*mcp.CallToolResult,TeamStatusOutput,error){
 		receivedStatus=in
