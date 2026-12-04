@@ -115,27 +115,7 @@ func (b *Bus) CallTool(ctx context.Context, name string, args map[string]any) (s
 }
 
 func (b *Bus) ReadState(ctx context.Context) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	var last error
-	for i := 0; i < 2; i++ {
-		cs, err := b.sess()
-		if err != nil {
-			last = err
-			continue
-		}
-		r, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "bus://state"})
-		if err != nil {
-			last = err
-			b.reset()
-			continue
-		}
-		if len(r.Contents) == 0 {
-			return "", fmt.Errorf("empty bus://state")
-		}
-		return r.Contents[0].Text, nil
-	}
-	return "", last
+	return b.CallTool(ctx, "bus_state", map[string]any{"client_id": "chat-gateway"})
 }
 
 /* ============ 2. 与 bus 真实格式对应的类型与解析 ============ */
@@ -155,6 +135,7 @@ func (b *Bus) PostTask(ctx context.Context, sid, role, title, payload, artifactK
 		"payload":      payload,
 		"artifact_key": artifactKey,
 		"created_by":   "chat-gateway",
+		"client_id":    "chat-gateway",
 	}
 	if sid != "" {
 		args["session_id"] = sid
