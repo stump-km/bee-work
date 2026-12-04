@@ -512,10 +512,11 @@ func cut(s string, n int) string {
 /* ============ 6. 网页对话接口 ============ */
 
 type Web struct {
-	g        *Gateway
-	code     string
-	mu       sync.Mutex
-	sessions map[string]bool
+	g            *Gateway
+	code         string
+	cookieSecure bool
+	mu           sync.Mutex
+	sessions     map[string]bool
 }
 
 // 返回的 session_id 是 cookie 的哈希，不能直接用 cookie 值：
@@ -560,7 +561,7 @@ func (w *Web) routes() http.Handler {
 		w.sessions[id] = true
 		w.mu.Unlock()
 		http.SetCookie(rw, &http.Cookie{Name: "sid", Value: id, Path: "/", HttpOnly: true,
-			Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: 7 * 86400})
+			Secure: w.cookieSecure, SameSite: http.SameSiteLaxMode, MaxAge: 7 * 86400})
 		writeJSON(rw, 200, map[string]string{"ok": "1"})
 	})
 	mux.HandleFunc("POST /api/chat", func(rw http.ResponseWriter, r *http.Request) {
@@ -633,7 +634,8 @@ func main() {
 
 	// v1 web-only: no Telegram startup (see section 5 note).
 
-	web := &Web{g: g, code: webCode, sessions: map[string]bool{}}
+	cookieSecure := strings.ToLower(strings.TrimSpace(os.Getenv("COOKIE_SECURE"))) != "false"
+	web := &Web{g: g, code: webCode, cookieSecure: cookieSecure, sessions: map[string]bool{}}
 	addr := os.Getenv("LISTEN")
 	if addr == "" {
 		addr = "127.0.0.1:9000"
