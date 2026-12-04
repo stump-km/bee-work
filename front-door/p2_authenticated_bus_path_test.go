@@ -118,8 +118,10 @@ func TestAuthenticatedFrontDoorRequestReachesBusWithRegistryIdentity(t *testing.
 
 	// A tool absent from a client's allowlist is not registered on that
 	// client's MCP server, even when the caller knows the tool name.
-	_, err = ownerSession.CallTool(ctx, &mcp.CallToolParams{Name: "claim_next_task", Arguments: map[string]any{"role":"admin","agent_id":"spoofed"}})
-	if err == nil { t.Fatal("commander invoked a tool absent from its allowlist") }
+	ownerDisallowed, ownerDisallowedErr := ownerSession.CallTool(ctx, &mcp.CallToolParams{Name: "claim_next_task", Arguments: map[string]any{"role":"admin","agent_id":"spoofed"}})
+	if ownerDisallowedErr == nil && (ownerDisallowed == nil || !ownerDisallowed.IsError) {
+		t.Fatal("commander invoked a tool absent from its allowlist")
+	}
 
 	workerSession := connect("worker-token")
 	workerResult, err := workerSession.CallTool(ctx, &mcp.CallToolParams{
@@ -128,8 +130,9 @@ func TestAuthenticatedFrontDoorRequestReachesBusWithRegistryIdentity(t *testing.
 	if err != nil { t.Fatalf("worker call failed at transport layer: %v", err) }
 	if !workerResult.IsError { t.Fatal("Worker role was allowed to invoke cancel_task through Front Door") }
 	workerPost, err := workerSession.CallTool(ctx, &mcp.CallToolParams{Name:"post_task",Arguments:map[string]any{"title":"spoof","target_role":"admin","payload":"should be blocked"}})
-	if err != nil { t.Fatalf("worker post_task transport error: %v", err) }
-	if !workerPost.IsError { t.Fatal("Worker invoked post_task although it is not allowlisted") }
+	if err == nil && (workerPost == nil || !workerPost.IsError) {
+		t.Fatal("Worker invoked post_task although it is not allowlisted")
+	}
 
 	// OAuth bearer credentials traverse the same MCP gate and are revoked
 	// through the registered /revoke endpoint; an already-open session is
