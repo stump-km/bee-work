@@ -769,9 +769,9 @@ func buildServer(store *BusStore) *mcp.Server {
 			return nil, CompleteTaskOutput{ID: taskID, Status: receiptStatus, ArtifactKey: receiptArtifact}, nil
 		}
 		if !errors.Is(receiptErr, sql.ErrNoRows) { return nil, CompleteTaskOutput{}, receiptErr }
-		var existingArtifactKey, statusNow, claimedNow, leaseExpires string
+		var existingArtifactKey, statusNow, claimedNow, leaseExpires, ownerID, sessionID string
 		var generation int64
-		err := store.db.QueryRowContext(ctx, `SELECT artifact_key, status, claimed_by, claim_generation, lease_expires FROM tasks WHERE id = ?`, taskID).Scan(&existingArtifactKey, &statusNow, &claimedNow, &generation, &leaseExpires)
+		err := store.db.QueryRowContext(ctx, `SELECT artifact_key, status, claimed_by, claim_generation, lease_expires, owner_id, session_id FROM tasks WHERE id = ?`, taskID).Scan(&existingArtifactKey, &statusNow, &claimedNow, &generation, &leaseExpires, &ownerID, &sessionID)
 		if errors.Is(err, sql.ErrNoRows) { return nil, CompleteTaskOutput{}, fmt.Errorf("task %q not found", taskID) }
 		if err != nil { return nil, CompleteTaskOutput{}, err }
 		if statusNow != "in_progress" || claimedNow != agentID || generation != generationToken {
@@ -813,8 +813,9 @@ func buildServer(store *BusStore) *mcp.Server {
 		if err != nil { return nil, CompleteTaskOutput{}, err }
 		if n != 1 { return nil, CompleteTaskOutput{}, fmt.Errorf("claim became stale before completion for task %q", taskID) }
 		if artKey != "" && in.FullContent != "" {
-			_, err = tx.ExecContext(ctx, `INSERT INTO artifacts (artifact_key, content, updated_at) VALUES (?, ?, ?) ON CONFLICT(artifact_key) DO UPDATE SET content=excluded.content,updated_at=excluded.updated_at`, artKey, in.FullContent, nowStr)
+			artifactResult, err := tx.ExecContext(ctx, `INSERT INTO artifacts (artifact_key, task_id, owner_id, session_id, content, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(artifact_key) DO UPDATE SET task_id=excluded.task_id,owner_id=excluded.owner_id,session_id=excluded.session_id,content=excluded.content,updated_at=excluded.updated_at WHERE artifacts.task_id=excluded.task_id`, artKey, taskID, ownerID, sessionID, in.FullContent, nowStr)
 			if err != nil { return nil, CompleteTaskOutput{}, err }
+			if affected, err := artifactResult.RowsAffected(); err != nil { return nil, CompleteTaskOutput{}, err } else if affected != 1 { return nil, CompleteTaskOutput{}, fmt.Errorf("artifact key %q is already owned by another task", artKey) }
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,claim_generation,occurred_at,details) VALUES(?,?,?,?,?,?)`, taskID, status, agentID, generationToken, nowStr, "task terminal transition"); err != nil { return nil, CompleteTaskOutput{}, err }
 		if _, err := tx.ExecContext(ctx, `INSERT INTO completion_receipts(idempotency_key,task_id,claim_generation,actor_id,status,artifact_key,created_at) VALUES(?,?,?,?,?,?,?)`, idempotencyKey, taskID, generationToken, agentID, status, artKey, nowStr); err != nil { return nil, CompleteTaskOutput{}, err }
