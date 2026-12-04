@@ -607,6 +607,20 @@ type OAuthData struct {
 	Tokens   []TokenRecord `json:"tokens"`
 }
 
+func cloneOAuthData(in OAuthData) OAuthData {
+	out := in
+	out.Clients = append([]OAuthClient(nil), in.Clients...)
+	for i := range out.Clients {
+		out.Clients[i].RedirectURIs = append([]string(nil), in.Clients[i].RedirectURIs...)
+		out.Clients[i].GrantTypes = append([]string(nil), in.Clients[i].GrantTypes...)
+		out.Clients[i].ResponseTypes = append([]string(nil), in.Clients[i].ResponseTypes...)
+	}
+	out.Requests = append([]AuthRequest(nil), in.Requests...)
+	out.Codes = append([]AuthCode(nil), in.Codes...)
+	out.Tokens = append([]TokenRecord(nil), in.Tokens...)
+	return out
+}
+
 type OAuthStore struct {
 	path string
 	mu   sync.Mutex
@@ -631,44 +645,37 @@ func NewOAuthStore(path string) (*OAuthStore, error) {
 }
 
 func (s *OAuthStore) saveLocked() error {
+	// Prune a copy and publish it in memory only after the durable rename
+	// succeeds. A failed write must not silently consume codes or tokens.
+	cleaned := cloneOAuthData(s.data)
 	now := time.Now()
-	reqs := s.data.Requests[:0]
-	for _, r := range s.data.Requests {
-		if !r.Used && now.Before(r.ExpiresAt) {
-			reqs = append(reqs, r)
-		}
+	reqs := cleaned.Requests[:0]
+	for _, r := range cleaned.Requests {
+		if !r.Used && now.Before(r.ExpiresAt) { reqs = append(reqs, r) }
 	}
-	s.data.Requests = reqs
-	codes := s.data.Codes[:0]
-	for _, c := range s.data.Codes {
-		if !c.Used && now.Before(c.ExpiresAt) {
-			codes = append(codes, c)
-		}
+	cleaned.Requests = reqs
+	codes := cleaned.Codes[:0]
+	for _, c := range cleaned.Codes {
+		if !c.Used && now.Before(c.ExpiresAt) { codes = append(codes, c) }
 	}
-	s.data.Codes = codes
-	toks := s.data.Tokens[:0]
-	for _, t := range s.data.Tokens {
-		if now.Before(t.RefreshExpiresAt) {
-			toks = append(toks, t)
-		}
+	cleaned.Codes = codes
+	toks := cleaned.Tokens[:0]
+	for _, t := range cleaned.Tokens {
+		if now.Before(t.RefreshExpiresAt) { toks = append(toks, t) }
 	}
-	s.data.Tokens = toks
+	cleaned.Tokens = toks
 
-	raw, err := json.MarshalIndent(s.data, "", "  ")
-	if err != nil {
-		return err
-	}
+	raw, err := json.MarshalIndent(cleaned, "", "  ")
+	if err != nil { return err }
 	raw = append(raw, '\n')
 	if dir := filepath.Dir(s.path); dir != "" {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return err
-		}
+		if err := os.MkdirAll(dir, 0o700); err != nil { return err }
 	}
 	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.path)
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil { return err }
+	if err := os.Rename(tmp, s.path); err != nil { return err }
+	s.data = cleaned
+	return nil
 }
 
 func (s *OAuthStore) findClientLocked(id string) *OAuthClient {
@@ -725,8 +732,10 @@ func (s *OAuthStore) Register(req registerRequest) (OAuthClient, string, error) 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	before := cloneOAuthData(s.data)
 	s.data.Clients = append(s.data.Clients, c)
 	if err := s.saveLocked(); err != nil {
+		s.data = before
 		return OAuthClient{}, "", err
 	}
 	return c, secret, nil
@@ -739,6 +748,7 @@ func (s *OAuthStore) CreateRequest(clientID, redirectURI, state, challenge, scop
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	before := cloneOAuthData(s.data)
 	s.data.Requests = append(s.data.Requests, AuthRequest{
 		IDHash:        hashToken(id),
 		OAuthClientID: clientID,
@@ -750,6 +760,7 @@ func (s *OAuthStore) CreateRequest(clientID, redirectURI, state, challenge, scop
 		ExpiresAt:     time.Now().Add(10 * time.Minute),
 	})
 	if err := s.saveLocked(); err != nil {
+		s.data = before
 		return "", err
 	}
 	return id, nil
@@ -774,9 +785,13 @@ func (s *OAuthStore) ConsumeRequest(id string) (AuthRequest, bool) {
 	for i := range s.data.Requests {
 		r := &s.data.Requests[i]
 		if r.IDHash == h && !r.Used && time.Now().Before(r.ExpiresAt) {
+			before := cloneOAuthData(s.data)
 			r.Used = true
 			out := *r
-			_ = s.saveLocked()
+			if err := s.saveLocked(); err != nil {
+				s.data = before
+				return AuthRequest{}, false
+			}
 			return out, true
 		}
 	}
@@ -807,6 +822,7 @@ func (s *OAuthStore) BindAndCode(id, boundClient string) (string, AuthRequest, e
 	if err != nil {
 		return "", AuthRequest{}, err
 	}
+	before := cloneOAuthData(s.data)
 	client.Status = "bound"
 	client.BoundClient = boundClient
 	req.Used = true
@@ -822,6 +838,7 @@ func (s *OAuthStore) BindAndCode(id, boundClient string) (string, AuthRequest, e
 	})
 	out := *req
 	if err := s.saveLocked(); err != nil {
+		s.data = before
 		return "", AuthRequest{}, err
 	}
 	return code, out, nil
@@ -899,6 +916,7 @@ func (s *OAuthStore) ExchangeCode(clientID, clientSecret, code, redirectURI, ver
 	if resource != "" && ac.Resource != "" && resource != ac.Resource {
 		return "", "", TokenRecord{}, errors.New("invalid_target")
 	}
+	before := cloneOAuthData(s.data)
 	ac.Used = true
 	res := ac.Resource
 	if res == "" {
@@ -906,9 +924,11 @@ func (s *OAuthStore) ExchangeCode(clientID, clientSecret, code, redirectURI, ver
 	}
 	access, refresh, rec, err = s.issueLocked(client, ac.Scope, res, "")
 	if err != nil {
+		s.data = before
 		return "", "", TokenRecord{}, err
 	}
 	if err := s.saveLocked(); err != nil {
+		s.data = before
 		return "", "", TokenRecord{}, err
 	}
 	return access, refresh, rec, nil
@@ -938,13 +958,16 @@ func (s *OAuthStore) Refresh(clientID, clientSecret, refreshToken string) (acces
 	if old.OAuthClientID != clientID || old.BoundClient != client.BoundClient {
 		return "", "", TokenRecord{}, errors.New("invalid_grant")
 	}
+	before := cloneOAuthData(s.data)
 	family, scope, resource := old.Family, old.Scope, old.Resource
 	old.Revoked = true
 	access, refresh, rec, err = s.issueLocked(client, scope, resource, family)
 	if err != nil {
+		s.data = before
 		return "", "", TokenRecord{}, err
 	}
 	if err := s.saveLocked(); err != nil {
+		s.data = before
 		return "", "", TokenRecord{}, err
 	}
 	return access, refresh, rec, nil
@@ -1000,8 +1023,13 @@ func (s *OAuthStore) RevokeToken(clientID, clientSecret, token string) error {
 		if rec.OAuthClientID != clientID || rec.Revoked {
 			return nil
 		}
+		before := cloneOAuthData(s.data)
 		rec.Revoked = true
-		return s.saveLocked()
+		if err := s.saveLocked(); err != nil {
+			s.data = before
+			return err
+		}
+		return nil
 	}
 	return nil
 }
