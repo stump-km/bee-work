@@ -204,7 +204,7 @@ type ClaimTaskOutput struct {
 type HeartbeatTaskInput struct {
 	TaskID          string `json:"task_id" jsonschema:"正在执行的任务 ID"`
 	AgentID         string `json:"agent_id" jsonschema:"当前认领该任务的 Agent ID"`
-	ClaimGeneration int64  `json:"claim_generation" jsonschema:"本次认领返回的代次令牌"`
+	ClaimGeneration int64  `json:"claim_generation,omitempty" jsonschema:"可选：本次认领返回的代次令牌；旧 Worker 仅在首次认领时可省略"`
 }
 
 type HeartbeatTaskOutput struct {
