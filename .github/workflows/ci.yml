@@ -68,7 +68,7 @@ jobs:
           cache-dependency-path: agent-bus/go.sum
       - name: Benchmark base and PR code on the same runner
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: 9988d00b8dba44575f6e86a11212128042855f4d
         run: |
           set -euo pipefail
           git worktree add --detach /tmp/bee-work-base "$BASE_SHA"
