@@ -147,6 +147,12 @@ func TestLegacyTasksMigrateToRoleQueueRouting(t *testing.T) {
 	var routing, recipient string
 	if err := store.db.QueryRow(`SELECT routing_kind, recipient_agent_id FROM tasks WHERE id='legacy-task'`).Scan(&routing,&recipient); err != nil { t.Fatal(err) }
 	if routing != "role_queue" || recipient != "" { t.Fatalf("legacy task migrated to routing=%q recipient=%q",routing,recipient) }
+	worker := testBusClient(t, store)
+	claimed, err := callBusTool[ClaimTaskOutput](t, worker, "claim_next_task", map[string]any{"role":"researcher","agent_id":"legacy-worker"})
+	if err != nil { t.Fatal(err) }
+	if !claimed.Found || claimed.Task == nil || claimed.Task.ID != "legacy-task" || claimed.Task.RoutingKind != "role_queue" {
+		t.Fatalf("pre-team task was not claimable after migration: %+v", claimed.Task)
+	}
 	var version4, teamTables int
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version=4`).Scan(&version4); err != nil { t.Fatal(err) }
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('team_requests','team_deliveries')`).Scan(&teamTables); err != nil { t.Fatal(err) }
