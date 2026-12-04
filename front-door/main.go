@@ -291,6 +291,7 @@ type BusStateOutput struct {
 
 type Client struct {
 	Name             string   `json:"name"`
+	ClientID         string   `json:"client_id,omitempty"`
 	OwnerID          string   `json:"owner_id,omitempty"`
 	AgentID          string   `json:"agent_id,omitempty"`
 	TokenHash        string   `json:"token_hash"`
@@ -1698,9 +1699,14 @@ func ownerIDForClient(c Client) string {
     return ""
 }
 
+func clientIDForClient(c Client) string {
+    if id := strings.TrimSpace(c.ClientID); id != "" { return id }
+    return strings.TrimSpace(c.Name)
+}
+
 func agentIDForClient(c Client) string {
     if id := strings.TrimSpace(c.AgentID); id != "" { return id }
-    return strings.TrimSpace(c.Name)
+    return clientIDForClient(c)
 }
 
 func (g *Gate) buildServer(c Client) *mcp.Server {
@@ -1718,7 +1724,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			ownerID := ownerIDForClient(c)
 			if ownerID == "" { return nil, PostTaskOutput{}, errors.New("this client has no bound Owner ID") }
 			in.OwnerID = ownerID
-			in.ClientID = c.Name
+			in.ClientID = clientIDForClient(c)
 			in.CreatedBy = c.Name
 			out, err := forward[PostTaskInput, PostTaskOutput](ctx, b, "post_task", in)
 			return nil, out, err
@@ -1929,6 +1935,7 @@ func gatectlAdd(args []string) error {
 	fs := flag.NewFlagSet("gatectl add", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	role := fs.String("role", "", "client role, e.g. commander")
+	clientID := fs.String("client-id", "", "stable Client ID; defaults to client name")
 	ownerID := fs.String("owner-id", "", "stable human Owner ID for owner-facing clients")
 	agentID := fs.String("agent-id", "", "stable Agent ID for worker clients")
 	tools := fs.String("tools", "", "comma-separated allowed tools")
@@ -1948,8 +1955,11 @@ func gatectlAdd(args []string) error {
 	if resolvedOwnerID == "" && strings.EqualFold(strings.TrimSpace(*role), "commander") { resolvedOwnerID = name }
 	resolvedAgentID := strings.TrimSpace(*agentID)
 	if resolvedAgentID == "" && strings.TrimSpace(*role) != "" && !strings.EqualFold(strings.TrimSpace(*role), "commander") { resolvedAgentID = name }
+	resolvedClientID := strings.TrimSpace(*clientID)
+	if resolvedClientID == "" { resolvedClientID = name }
 	client := Client{
 		Name:             name,
+		ClientID:         resolvedClientID,
 		OwnerID:          resolvedOwnerID,
 		AgentID:          resolvedAgentID,
 		TokenHash:        hashToken(token),
@@ -2003,6 +2013,7 @@ func gatectlPathSecret(args []string) error {
 	fs := flag.NewFlagSet("gatectl path-secret", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	role := fs.String("role", "commander", "client role, e.g. commander")
+	clientID := fs.String("client-id", "", "stable Client ID; defaults to client name")
 	ownerID := fs.String("owner-id", "", "stable human Owner ID for this owner-facing client")
 	tools := fs.String("tools", "", "comma-separated allowed tools")
 	resources := fs.String("resources", "", "comma-separated allowed resources")
@@ -2027,8 +2038,11 @@ func gatectlPathSecret(args []string) error {
 	enabled := true
 	resolvedOwnerID := strings.TrimSpace(*ownerID)
 	if resolvedOwnerID == "" && strings.EqualFold(strings.TrimSpace(*role), "commander") { resolvedOwnerID = name }
+	resolvedClientID := strings.TrimSpace(*clientID)
+	if resolvedClientID == "" { resolvedClientID = name }
 	client := Client{
 		Name:             name,
+		ClientID:         resolvedClientID,
 		OwnerID:          resolvedOwnerID,
 		PathSecretHash:   hashToken(secret),
 		Role:             *role,
