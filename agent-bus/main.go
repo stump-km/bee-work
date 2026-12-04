@@ -426,6 +426,8 @@ type PingPresenceOutput struct {
 // the summary truncated to at most 200 characters.
 type SlimTask struct {
 	ID              string `json:"id"`
+	OwnerID         string `json:"owner_id,omitempty"`
+	ClientID        string `json:"client_id,omitempty"`
 	ClaimGeneration int64  `json:"claim_generation"`
 	SessionID    string `json:"session_id,omitempty"`
 	Title        string `json:"title"`
@@ -447,7 +449,10 @@ type BusStateSnapshot struct {
 	Agents       []AgentPresence `json:"agents"`
 }
 
-type BusStateInput struct{}
+type BusStateInput struct {
+	OwnerID  string `json:"owner_id,omitempty" jsonschema:"Front Door 注入的可信 Owner ID"`
+	ClientID string `json:"client_id,omitempty" jsonschema:"内部服务的可信 Client ID"`
+}
 
 func truncateRunes(s string, n int) string {
 	r := []rune(s)
@@ -460,7 +465,7 @@ func truncateRunes(s string, n int) string {
 // snapshotLocked builds the slim state snapshot. Callers must hold s.mu.
 func (s *BusStore) snapshotLocked(ctx context.Context) (BusStateSnapshot, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, session_id, title, target_role, created_by, claimed_by, status, summary, artifact_key, lease_expires, claim_generation, updated_at
+		SELECT id, session_id, owner_id, client_id, title, target_role, created_by, claimed_by, status, summary, artifact_key, lease_expires, claim_generation, updated_at
 		FROM tasks
 		ORDER BY seq ASC
 	`)
@@ -471,7 +476,7 @@ func (s *BusStore) snapshotLocked(ctx context.Context) (BusStateSnapshot, error)
 	for rows.Next() {
 		var t SlimTask
 		if err := rows.Scan(
-			&t.ID, &t.SessionID, &t.Title, &t.TargetRole,
+			&t.ID, &t.SessionID, &t.OwnerID, &t.ClientID, &t.Title, &t.TargetRole,
 			&t.CreatedBy, &t.ClaimedBy, &t.Status, &t.Summary,
 			&t.ArtifactKey, &t.LeaseExpires, &t.ClaimGeneration, &t.UpdatedAt,
 		); err != nil {
@@ -519,6 +524,37 @@ func (s *BusStore) snapshotLocked(ctx context.Context) (BusStateSnapshot, error)
 		ArtifactKeys: artifactKeys,
 		Agents:       agents,
 	}, nil
+}
+
+func (s *BusStore) snapshotForIdentityLocked(ctx context.Context, ownerID, clientID string) (BusStateSnapshot, error) {
+    ownerID = strings.TrimSpace(ownerID)
+    clientID = strings.TrimSpace(clientID)
+    if ownerID == "" && clientID == "" {
+        return BusStateSnapshot{}, errors.New("owner_id or client_id is required")
+    }
+    snap, err := s.snapshotLocked(ctx)
+    if err != nil { return BusStateSnapshot{}, err }
+    filtered := make([]SlimTask, 0)
+    taskIDs := make(map[string]bool)
+    for _, task := range snap.Tasks {
+        allowed := false
+        if ownerID != "" && task.OwnerID == ownerID { allowed = true }
+        if clientID != "" && task.ClientID == clientID { allowed = true }
+        if allowed { filtered = append(filtered, task); taskIDs[task.ID] = true }
+    }
+    snap.Tasks = filtered
+    keys := make([]string, 0)
+    for _, key := range snap.ArtifactKeys {
+        var taskID string
+        err := s.db.QueryRowContext(ctx, `SELECT task_id FROM artifacts WHERE artifact_key = ?`, key).Scan(&taskID)
+        if err == nil && taskIDs[taskID] { keys = append(keys, key) }
+    }
+    snap.ArtifactKeys = keys
+    // Presence is a team-wide operational view. Do not leak the roster through
+    // a tenant-scoped task-board query; a dedicated authorized roster API can
+    // expose it later.
+    snap.Agents = []AgentPresence{}
+    return snap, nil
 }
 
 func buildServer(store *BusStore) *mcp.Server {
