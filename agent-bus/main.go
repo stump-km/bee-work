@@ -552,7 +552,7 @@ func buildServer(store *BusStore) *mcp.Server {
 
 		var t Task
 		err := store.db.QueryRowContext(ctx, `
-			SELECT id, session_id, title, target_role, payload, created_by, claimed_by, status, summary, artifact_key, lease_expires, updated_at
+			SELECT id, session_id, title, target_role, payload, created_by, claimed_by, status, summary, artifact_key, lease_expires, claim_generation, attempt_count, last_error, updated_at
 			FROM tasks
 			WHERE status = 'pending' AND target_role = ?
 			ORDER BY seq ASC
@@ -560,7 +560,7 @@ func buildServer(store *BusStore) *mcp.Server {
 		`, role).Scan(
 			&t.ID, &t.SessionID, &t.Title, &t.TargetRole, &t.Payload,
 			&t.CreatedBy, &t.ClaimedBy, &t.Status, &t.Summary,
-			&t.ArtifactKey, &t.LeaseExpires, &t.UpdatedAt,
+			&t.ArtifactKey, &t.LeaseExpires, &t.ClaimGeneration, &t.AttemptCount, &t.LastError, &t.UpdatedAt,
 		)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ClaimTaskOutput{
@@ -575,11 +575,19 @@ func buildServer(store *BusStore) *mcp.Server {
 		leaseExp := formatUTC(now.Add(store.leaseTTL))
 		nowStr := formatUTC(now)
 
-		res, err := store.db.ExecContext(ctx, `
+		tx, err := store.db.BeginTx(ctx, nil)
+		if err != nil {
+			return nil, ClaimTaskOutput{}, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		res, err := tx.ExecContext(ctx, `
 			UPDATE tasks
 			SET status = 'in_progress',
 			    claimed_by = ?,
 			    lease_expires = ?,
+			    claim_generation = claim_generation + 1,
+			    attempt_count = attempt_count + 1,
+			    last_error = '',
 			    updated_at = ?
 			WHERE id = ? AND status = 'pending'
 		`, agentID, leaseExp, nowStr, t.ID)
@@ -596,10 +604,18 @@ func buildServer(store *BusStore) *mcp.Server {
 				Message: "task was claimed concurrently, please retry",
 			}, nil
 		}
-
+		t.ClaimGeneration++
+		t.AttemptCount++
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,claim_generation,occurred_at,details) VALUES(?,?,?,?,?,?)`, t.ID, "claimed", agentID, t.ClaimGeneration, nowStr, "task claimed"); err != nil {
+			return nil, ClaimTaskOutput{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, ClaimTaskOutput{}, err
+		}
 		t.Status = "in_progress"
 		t.ClaimedBy = agentID
 		t.LeaseExpires = leaseExp
+		t.LastError = ""
 		t.UpdatedAt = nowStr
 
 		// Claiming is proof of life: refresh the claimer's presence row.
