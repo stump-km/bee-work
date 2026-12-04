@@ -42,6 +42,18 @@ func (a authRT) RoundTrip(r *http.Request) (*http.Response, error) {
 	return a.base.RoundTrip(r)
 }
 
+// contextRT binds every HTTP exchange in an MCP session to the caller's
+// operation context. The MCP SDK may create request contexts internally;
+// this wrapper ensures an outer deadline still bounds the handshake.
+type contextRT struct {
+	ctx  context.Context
+	base http.RoundTripper
+}
+
+func (a contextRT) RoundTrip(r *http.Request) (*http.Response, error) {
+	return a.base.RoundTrip(r.WithContext(a.ctx))
+}
+
 type Bus struct {
 	url, tok string
 }
@@ -54,14 +66,19 @@ type Bus struct {
 // in-flight call (the fox's bus_state reads dropping mid-stream).
 // The bus is on localhost and traffic is low, so the per-call handshake
 // cost is fine and buys full isolation between calls.
-func (b *Bus) connect() (*mcp.ClientSession, error) {
+func (b *Bus) connect(ctx context.Context) (*mcp.ClientSession, *http.Transport, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.ResponseHeaderTimeout = 30 * time.Second
 	c := mcp.NewClient(&mcp.Implementation{Name: "front-door-gate", Version: "1.0.0"}, nil)
-	return c.Connect(context.Background(), &mcp.StreamableClientTransport{
+	session, err := c.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:   b.url,
-		HTTPClient: &http.Client{Transport: authRT{tok: b.tok, base: tr}},
+		HTTPClient: &http.Client{Transport: authRT{tok: b.tok, base: contextRT{ctx: ctx, base: tr}}},
 	}, nil)
+	if err != nil {
+		tr.CloseIdleConnections()
+		return nil, nil, err
+	}
+	return session, tr, nil
 }
 
 func resultText(res *mcp.CallToolResult) string {
@@ -90,13 +107,14 @@ func (b *Bus) CallTool(ctx context.Context, name string, args map[string]any) (s
 	defer cancel()
 	var last error
 	for i := 0; i < 2; i++ {
-		cs, err := b.connect()
+		cs, tr, err := b.connect(ctx)
 		if err != nil {
 			last = err
 			continue
 		}
 		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
 		_ = cs.Close()
+		tr.CloseIdleConnections()
 		if err != nil {
 			last = err
 			continue
@@ -114,13 +132,14 @@ func (b *Bus) ReadState(ctx context.Context) (string, error) {
 	defer cancel()
 	var last error
 	for i := 0; i < 2; i++ {
-		cs, err := b.connect()
+		cs, tr, err := b.connect(ctx)
 		if err != nil {
 			last = err
 			continue
 		}
 		r, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "bus://state"})
 		_ = cs.Close()
+		tr.CloseIdleConnections()
 		if err != nil {
 			last = err
 			continue
