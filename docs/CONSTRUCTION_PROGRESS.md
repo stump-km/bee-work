@@ -35,7 +35,11 @@ This file tracks implementation against the bee-work construction handbook. A ph
 - Added completion fault injection at the final idempotency-receipt write; task state, artifact, completion event, and receipt are verified to roll back atomically.
 - Changed persisted lease timestamps to fixed-width UTC nanosecond precision because SQLite compares them lexically; existing lease values are normalized on database open. Tests cover subsecond ordering and legacy timestamp normalization.
 
-**Remaining P1 work:** final cancellation-state policy. Clock-jump behavior is now explicitly tested: backward steps cannot shorten a lease, while forward steps may cause early reclaim but generation fencing prevents stale completion. This is not a substitute for synchronized clocks across hosts.
+- Added owner-scoped `cancel_task`: only the authenticated task Owner may cancel a pending or in-progress task; cancellation clears the claim and lease, increments `claim_generation`, and appends one audit event in the same transaction.
+- Cancellation is idempotent for an already-cancelled task. Completed and failed tasks cannot be cancelled. Stale Worker heartbeat/completion requests are fenced by the generation change.
+- Front Door exposes cancellation only to commander/admin clients and overwrites caller-supplied Owner ID with the registry-bound identity. Worker roles cannot invoke it through the Gate.
+
+**Remaining P1 work:** validate the cancellation path in CI and the local stack; review cancellation races across independent Bus processes. Clock-jump behavior is explicitly tested: backward steps cannot shorten a lease, while forward steps may cause early reclaim but generation fencing prevents stale completion. This is not a substitute for synchronized clocks across hosts.
 
 ## P2 — Identity, authorization, and resource isolation
 
@@ -51,7 +55,7 @@ This file tracks implementation against the bee-work construction handbook. A ph
 - Added Front Door middleware tests proving authenticated requests receive registry-bound Client/Owner/Role identity, disabled static credentials are rejected on the next request, and invalid credentials do not reach the handler.
 - Added commander-versus-worker default-deny allowlist tests for tools and resources.
 
-**Remaining P2 work:** exercise the complete authenticated MCP request path from Front Door through Bus (the new tests currently cover middleware and policy helpers, not the full chain); verify OAuth access-token revocation (implemented and CI-tested in PR #7) and actual registered-tool exposure for role/allowlist combinations; add per-owner presence/roster semantics; test artifact-key collision and authorization rollback paths; and complete the security audit review.
+**Remaining P2 work:** exercise the complete authenticated MCP request path from Front Door through Bus (including cancellation, token revocation, and role/allowlist combinations); add per-owner presence/roster semantics; test authorization rollback paths; and complete the security audit review. Artifact-key collision rollback is covered by the P1/P2 regression suite.
 
 ## P3–P6 — Team Orchestrator and operations
 
