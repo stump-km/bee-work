@@ -319,6 +319,12 @@ type BusStateOutput struct {
 	Agents       []AgentPresence `json:"agents"`
 }
 
+// ChatStateOutput is the owner-scoped task feed used by the trusted Chat
+// Gateway poller. It is separate from the compact owner-facing bus_state view.
+type ChatStateOutput struct {
+	Tasks []Task `json:"tasks"`
+}
+
 /* ================= Client registry ================= */
 
 type Client struct {
@@ -1982,6 +1988,23 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			in.ClientID = clientIDForClient(c)
 			out, err := forward[PingPresenceInput, PingPresenceOutput](ctx, b, "ping_presence", in)
 			return nil, out, err
+		})
+	}
+	if c.allowsTool("chat_state") && strings.EqualFold(strings.TrimSpace(c.Role), "chat-gateway") {
+		mcp.AddTool(server, &mcp.Tool{
+			Name: "chat_state",
+			Description: "读取当前 Chat Gateway Owner 范围内的任务流，供内部会话轮询使用",
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		}, func(ctx context.Context, req *mcp.CallToolRequest, in struct{}) (*mcp.CallToolResult, ChatStateOutput, error) {
+			ownerID := ownerIDForClient(c)
+			if ownerID == "" { return nil, ChatStateOutput{}, errors.New("chat-gateway has no bound Owner ID") }
+			text, err := b.CallTool(ctx, "bus_state", map[string]any{"owner_id": ownerID})
+			if err != nil { return nil, ChatStateOutput{}, err }
+			var snapshot struct { Tasks []Task `json:"tasks"` }
+			if err := json.Unmarshal([]byte(text), &snapshot); err != nil {
+				return nil, ChatStateOutput{}, fmt.Errorf("parse chat state: %w", err)
+			}
+			return nil, ChatStateOutput{Tasks: snapshot.Tasks}, nil
 		})
 	}
 	if c.allowsTool("bus_state") {
