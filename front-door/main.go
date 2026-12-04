@@ -1579,7 +1579,10 @@ func (g *Gate) oauthAudit(next http.HandlerFunc) http.HandlerFunc {
 		}
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		next(sw, r)
-		g.audit.Log("-", "oauth", detail, r.URL.Path, sw.status)
+		g.audit.LogEvent(AuditEvent{
+			EventType: "oauth_request", Method: "oauth", Tool: detail,
+			Path: r.URL.Path, Status: sw.status,
+		})
 	}
 }
 
