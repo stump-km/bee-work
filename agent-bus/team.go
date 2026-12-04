@@ -27,31 +27,69 @@ type CreateTeamRequestInput struct {
 }
 
 type TeamRequestRecord struct {
-	ID               string
-	OwnerID          string
-	ClientID         string
-	SessionID        string
-	Instruction      string
-	DispatchMode     string
-	AudienceSnapshot []TeamParticipant
-	CoordinatorID    string
-	ResponsePolicy   string
-	Status           string
-	CreatedBy        string
-	CreatedAt        string
-	UpdatedAt        string
+	ID               string            `json:"id"`
+	OwnerID          string            `json:"owner_id"`
+	ClientID         string            `json:"client_id"`
+	SessionID        string            `json:"session_id"`
+	Instruction      string            `json:"instruction"`
+	DispatchMode     string            `json:"dispatch_mode"`
+	AudienceSnapshot []TeamParticipant `json:"audience_snapshot"`
+	CoordinatorID    string            `json:"coordinator_id,omitempty"`
+	ResponsePolicy   string            `json:"response_policy"`
+	Status           string            `json:"status"`
+	CreatedBy        string            `json:"created_by"`
+	CreatedAt        string            `json:"created_at"`
+	UpdatedAt        string            `json:"updated_at"`
 }
 
 type TeamDeliveryRecord struct {
-	ID              string
-	ParentRequestID string
-	ParticipantID   string
-	RoleSnapshot    string
-	ChildTaskID     string
-	State           string
-	ResultRef       string
-	CreatedAt       string
-	UpdatedAt       string
+	ID              string `json:"id"`
+	ParentRequestID string `json:"parent_request_id"`
+	ParticipantID   string `json:"participant_id"`
+	RoleSnapshot    string `json:"role_snapshot"`
+	ChildTaskID     string `json:"child_task_id"`
+	State           string `json:"state"`
+	ResultRef       string `json:"result_ref,omitempty"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
+}
+
+type TeamCommandInput struct {
+	OwnerID           string   `json:"owner_id,omitempty"`
+	ClientID          string   `json:"client_id,omitempty"`
+	SessionID         string   `json:"session_id,omitempty"`
+	Instruction       string   `json:"instruction"`
+	DispatchMode      string   `json:"dispatch_mode"`
+	RecipientAgentIDs []string `json:"recipient_agent_ids,omitempty"`
+	TargetRoles       []string `json:"target_roles,omitempty"`
+	IncludeOffline    bool     `json:"include_offline,omitempty"`
+	CoordinatorID     string   `json:"coordinator_id,omitempty"`
+	ResponsePolicy    string   `json:"response_policy,omitempty"`
+}
+
+type TeamCommandOutput struct {
+	Request    TeamRequestRecord    `json:"request"`
+	Deliveries []TeamDeliveryRecord `json:"deliveries"`
+}
+
+type TeamStatusInput struct {
+	OwnerID   string `json:"owner_id,omitempty"`
+	ClientID  string `json:"client_id,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
+}
+
+type TeamDeliveryStatus struct {
+	Delivery  TeamDeliveryRecord `json:"delivery"`
+	TaskStatus string            `json:"task_status"`
+	Summary   string             `json:"summary,omitempty"`
+	ArtifactKey string           `json:"artifact_key,omitempty"`
+}
+
+type TeamStatusOutput struct {
+	Roster     []AgentPresence      `json:"roster"`
+	Request    *TeamRequestRecord   `json:"request,omitempty"`
+	Deliveries []TeamDeliveryStatus `json:"deliveries"`
 }
 
 // createTeamRequest is the M0/M1 transactional primitive. It deliberately
@@ -208,4 +246,149 @@ func (s *BusStore) teamRequestOwner(ctx context.Context, requestID string) (stri
 		return "", errors.New("team request not found")
 	}
 	return ownerID, err
+}
+
+
+func (s *BusStore) ownerRoster(ctx context.Context, ownerID string) ([]AgentPresence, error) {
+	ownerID = strings.TrimSpace(ownerID)
+	if ownerID == "" { return nil, errors.New("owner_id is required") }
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.currentTime()
+	ownerRows, err := s.listOwnerPresenceLocked(ctx, now, ownerID, "")
+	if err != nil { return nil, err }
+	globalRows, err := s.listPresenceLocked(ctx, now)
+	if err != nil { return nil, err }
+	global := make(map[string]AgentPresence, len(globalRows))
+	for _, item := range globalRows { global[item.AgentID] = item }
+	for i := range ownerRows {
+		if item, ok := global[ownerRows[i].AgentID]; ok {
+			// Availability is global: a Worker busy on another Owner's live
+			// lease must not be advertised as available to this Owner.
+			ownerRows[i].Tier = item.Tier
+			ownerRows[i].Alive = item.Alive
+			ownerRows[i].LastSeen = item.LastSeen
+			ownerRows[i].EmptyStrikes = item.EmptyStrikes
+		} else {
+			ownerRows[i].Tier = "registered"
+			ownerRows[i].Alive = false
+		}
+	}
+	if ownerRows == nil { ownerRows = []AgentPresence{} }
+	return ownerRows, nil
+}
+
+func selectTeamRecipients(mode string, requestedIDs, requestedRoles []string, includeOffline bool, roster []AgentPresence) ([]TeamParticipant, error) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	byID := make(map[string]AgentPresence, len(roster))
+	for _, item := range roster { byID[item.AgentID] = item }
+	eligible := func(item AgentPresence) bool {
+		if includeOffline { return true }
+		return item.Tier == "available" || item.Tier == "recently_active"
+	}
+	selected := make([]TeamParticipant, 0)
+	switch mode {
+	case "direct":
+		if len(requestedIDs) != 1 || len(requestedRoles) != 0 {
+			return nil, errors.New("direct dispatch requires exactly one recipient_agent_id and no target_roles")
+		}
+		id := strings.TrimSpace(requestedIDs[0])
+		item, ok := byID[id]
+		if !ok { return nil, fmt.Errorf("unknown participant %q for this Owner", id) }
+		selected = append(selected, TeamParticipant{AgentID:item.AgentID,Role:item.Role})
+	case "role":
+		if len(requestedIDs) != 0 || len(requestedRoles) == 0 {
+			return nil, errors.New("role dispatch requires target_roles and no recipient_agent_ids")
+		}
+		roles := make(map[string]bool, len(requestedRoles))
+		for _, role := range requestedRoles {
+			role = strings.ToLower(strings.TrimSpace(role))
+			if role == "" { return nil, errors.New("target_roles cannot contain empty values") }
+			roles[role] = true
+		}
+		for _, item := range roster {
+			if roles[strings.ToLower(strings.TrimSpace(item.Role))] && eligible(item) {
+				selected = append(selected, TeamParticipant{AgentID:item.AgentID,Role:item.Role})
+			}
+		}
+	case "broadcast":
+		if len(requestedIDs) != 0 || len(requestedRoles) != 0 {
+			return nil, errors.New("broadcast dispatch does not accept recipient_agent_ids or target_roles")
+		}
+		for _, item := range roster {
+			if eligible(item) { selected = append(selected, TeamParticipant{AgentID:item.AgentID,Role:item.Role}) }
+		}
+	default:
+		return nil, fmt.Errorf("unsupported dispatch_mode %q", mode)
+	}
+	if len(selected) == 0 { return nil, errors.New("no_eligible_participants") }
+	return selected, nil
+}
+
+func validateTeamActor(ctx context.Context, ownerID, clientID, sessionID string) error {
+	actor, ok := actorFromContext(ctx)
+	if !ok {
+		// Direct in-process MCP tests and trusted internal calls have no HTTP
+		// actor envelope. Production Bus HTTP requests always pass the signed
+		// actor middleware before reaching these handlers.
+		return nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(actor.Role), "commander") {
+		return errors.New("team operations require a commander identity")
+	}
+	if strings.TrimSpace(actor.OwnerID) == "" || strings.TrimSpace(actor.OwnerID) != strings.TrimSpace(ownerID) {
+		return errors.New("team Owner identity does not match the signed actor")
+	}
+	if strings.TrimSpace(actor.ClientID) != strings.TrimSpace(clientID) {
+		return errors.New("team Client identity does not match the signed actor")
+	}
+	if strings.TrimSpace(sessionID) != "mcp-client:"+strings.TrimSpace(actor.ClientID) {
+		return errors.New("team Session identity does not match the signed Client")
+	}
+	return nil
+}
+
+func (s *BusStore) teamStatus(ctx context.Context, ownerID, clientID, sessionID, requestID string) (TeamStatusOutput, error) {
+	ownerID, clientID, sessionID = strings.TrimSpace(ownerID), strings.TrimSpace(clientID), strings.TrimSpace(sessionID)
+	if ownerID == "" || clientID == "" || sessionID == "" { return TeamStatusOutput{}, errors.New("owner_id, client_id, and session_id are required") }
+	roster, err := s.ownerRoster(ctx, ownerID)
+	if err != nil { return TeamStatusOutput{}, err }
+	out := TeamStatusOutput{Roster:roster,Deliveries:[]TeamDeliveryStatus{}}
+	requestID = strings.TrimSpace(requestID)
+	if requestID == "" { return out,nil }
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var parent TeamRequestRecord
+	var audienceJSON string
+	err = s.db.QueryRowContext(ctx, `
+		SELECT id, owner_id, client_id, session_id, instruction, dispatch_mode, audience_snapshot,
+		       coordinator_id, response_policy, status, created_by, created_at, updated_at
+		FROM team_requests WHERE id=? AND owner_id=? AND client_id=? AND session_id=?
+	`, requestID, ownerID, clientID, sessionID).Scan(
+		&parent.ID,&parent.OwnerID,&parent.ClientID,&parent.SessionID,&parent.Instruction,&parent.DispatchMode,&audienceJSON,
+		&parent.CoordinatorID,&parent.ResponsePolicy,&parent.Status,&parent.CreatedBy,&parent.CreatedAt,&parent.UpdatedAt,
+	)
+	if errors.Is(err,sql.ErrNoRows) { return TeamStatusOutput{}, errors.New("team request not found") }
+	if err != nil { return TeamStatusOutput{},err }
+	if err := json.Unmarshal([]byte(audienceJSON),&parent.AudienceSnapshot); err != nil { return TeamStatusOutput{},fmt.Errorf("decode audience snapshot: %w",err) }
+	rows,err:=s.db.QueryContext(ctx,`
+		SELECT d.id,d.parent_request_id,d.participant_id,d.role_snapshot,d.child_task_id,d.state,d.result_ref,d.created_at,d.updated_at,
+		       t.status,t.summary,t.artifact_key
+		FROM team_deliveries d JOIN tasks t ON t.id=d.child_task_id
+		WHERE d.parent_request_id=? ORDER BY d.seq ASC
+	`,requestID)
+	if err!=nil{return TeamStatusOutput{},err}
+	defer rows.Close()
+	for rows.Next(){
+		var item TeamDeliveryStatus
+		d:=&item.Delivery
+		if err:=rows.Scan(&d.ID,&d.ParentRequestID,&d.ParticipantID,&d.RoleSnapshot,&d.ChildTaskID,&d.State,&d.ResultRef,&d.CreatedAt,&d.UpdatedAt,
+			&item.TaskStatus,&item.Summary,&item.ArtifactKey);err!=nil{return TeamStatusOutput{},err}
+		item.Summary=truncateRunes(item.Summary,200)
+		out.Deliveries=append(out.Deliveries,item)
+	}
+	if err:=rows.Err();err!=nil{return TeamStatusOutput{},err}
+	out.Request=&parent
+	return out,nil
 }
