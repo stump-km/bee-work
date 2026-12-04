@@ -1798,6 +1798,11 @@ func agentIDForClient(c Client) string {
     return clientIDForClient(c)
 }
 
+func canCancelTasks(c Client) bool {
+	role := strings.ToLower(strings.TrimSpace(c.Role))
+	return role == "commander" || role == "admin"
+}
+
 func (g *Gate) buildServer(c Client) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "universal-front-door",
@@ -1857,8 +1862,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Name:        "cancel_task",
 			Description: "取消由当前 Owner 派发的 pending 或 in_progress 任务；终态任务不可取消",
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in CancelTaskInput) (*mcp.CallToolResult, CancelTaskOutput, error) {
-			role := strings.ToLower(strings.TrimSpace(c.Role))
-			if role != "commander" && role != "admin" {
+			if !canCancelTasks(c) {
 				return nil, CancelTaskOutput{}, errors.New("only commander/admin clients may cancel tasks")
 			}
 			ownerID := ownerIDForClient(c)
