@@ -31,8 +31,11 @@ This file tracks implementation against the bee-work construction handbook. A ph
 - The DeepSeek Worker sends the generation token and periodically heartbeats long-running work.
 - First-attempt compatibility is retained for older Workers that omit the generation token. Once a task has been reclaimed/retried, omission is rejected; this prevents a legacy Worker from writing over a later attempt.
 - Added tests for competing claims, expired heartbeat rejection, stale-owner completion rejection, first-attempt legacy compatibility, idempotent completion, and legacy schema migration.
+- Added cross-store concurrent claim testing using independent BusStore instances over the same SQLite file; exactly one claimant wins without a database error.
+- Added completion fault injection at the final idempotency-receipt write; task state, artifact, completion event, and receipt are verified to roll back atomically.
+- Changed persisted lease timestamps to fixed-width UTC nanosecond precision because SQLite compares them lexically; existing lease values are normalized on database open. Tests cover subsecond ordering and legacy timestamp normalization.
 
-**Remaining P1 work:** cross-process SQLite race testing, transaction fault injection for artifact rollback, explicit clock-anomaly tests, and a final cancellation-state policy.
+**Remaining P1 work:** explicit operating-system clock-jump behavior tests (fixed-width formatting does not make wall-clock jumps monotonic) and a final cancellation-state policy.
 
 ## P2 — Identity, authorization, and resource isolation
 
@@ -45,8 +48,10 @@ This file tracks implementation against the bee-work construction handbook. A ph
 - Task audit events carry Owner, Client, Session, generation, and reason-code fields. SQLite triggers prevent application-level UPDATE and DELETE of event rows.
 - Chat Gateway cookies remain Secure by default. COOKIE_SECURE=false is an explicit local-HTTP-only override.
 - Regression tests cover cross-owner and cross-session artifact reads, owner/client state filtering, audit metadata, append-only enforcement, chat job session isolation, and identity binding helpers.
+- Added Front Door middleware tests proving authenticated requests receive registry-bound Client/Owner/Role identity, disabled static credentials are rejected on the next request, and invalid credentials do not reach the handler.
+- Added commander-versus-worker default-deny allowlist tests for tools and resources.
 
-**Remaining P2 work:** test the full authenticated Front Door path end-to-end (including token revocation and role/allowlist combinations), add per-owner presence/roster semantics, test artifact-key collision and authorization rollback paths, and complete the security audit review.
+**Remaining P2 work:** exercise the complete authenticated MCP request path from Front Door through Bus (the new tests currently cover middleware and policy helpers, not the full chain); cover OAuth access-token revocation and actual registered-tool exposure for role/allowlist combinations; add per-owner presence/roster semantics; test artifact-key collision and authorization rollback paths; and complete the security audit review.
 
 ## P3–P6 — Team Orchestrator and operations
 

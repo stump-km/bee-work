@@ -226,6 +226,10 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("record schema migration: %w", err)
 	}
+	if err := normalizeLeaseTimestamps(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("normalize lease timestamps: %w", err)
+	}
 
 	return &BusStore{
 		db:          db,
@@ -238,8 +242,51 @@ func (s *BusStore) Close() error {
 	return s.db.Close()
 }
 
+// Use a fixed-width UTC representation because lease comparisons are
+// performed lexically by SQLite. RFC3339Nano trims trailing fractional
+// zeros, which makes variable-width timestamp strings unsafe to order.
 func formatUTC(t time.Time) string {
-	return t.UTC().Format(time.RFC3339Nano)
+	return t.UTC().Format("2006-01-02T15:04:05.000000000Z")
+}
+
+func normalizeLeaseTimestamps(db *sql.DB) error {
+	rows, err := db.Query(`SELECT id, lease_expires FROM tasks WHERE lease_expires != ''`)
+	if err != nil {
+		return err
+	}
+	type leaseRow struct{ id, value string }
+	var updates []leaseRow
+	for rows.Next() {
+		var item leaseRow
+		if err := rows.Scan(&item.id, &item.value); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		parsed, err := time.Parse(time.RFC3339Nano, item.value)
+		if err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("invalid lease_expires for task %s: %w", item.id, err)
+		}
+		item.value = formatUTC(parsed)
+		updates = append(updates, item)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, item := range updates {
+		if _, err := tx.Exec(`UPDATE tasks SET lease_expires=? WHERE id=?`, item.value, item.id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *BusStore) reclaimExpiredLeasesLocked(ctx context.Context, now time.Time) error {
