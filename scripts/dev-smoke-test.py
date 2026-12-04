@@ -52,7 +52,15 @@ def main():
             return
         time.sleep(0.5)
 
-    raise SystemExit(f"timed out waiting for test worker; inspect {DATA / 'test-worker.log'}")
+    diagnostics = []
+    for name in ("test-worker.log", "front-door.log", "chat-gateway.log", "agent-bus.log"):
+        path = DATA / name
+        if path.exists():
+            tail = "\\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-35:])
+            diagnostics.append(f"--- {name} ---\\n{tail}")
+    raise SystemExit(
+        f"timed out waiting for test worker; diagnostics:\\n" + "\\n".join(diagnostics)
+    )
 
 
 if __name__ == "__main__":
