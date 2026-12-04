@@ -29,7 +29,7 @@ type Task struct {
 	Payload      string `json:"payload"`
 	CreatedBy    string `json:"created_by"`
 	ClaimedBy    string `json:"claimed_by,omitempty"`
-	Status       string `json:"status"` // pending | in_progress | completed | failed
+	Status       string `json:"status"` // pending | in_progress | completed | failed | cancelled
 	Summary      string `json:"summary,omitempty"`
 	ArtifactKey  string `json:"artifact_key,omitempty"`
 	LeaseExpires    string `json:"lease_expires,omitempty"`
@@ -479,6 +479,16 @@ type CompleteTaskOutput struct {
 	ID          string `json:"id"`
 	Status      string `json:"status"`
 	ArtifactKey string `json:"artifact_key,omitempty"`
+}
+
+type CancelTaskInput struct {
+	TaskID  string `json:"task_id" jsonschema:"要取消的任务 ID"`
+	OwnerID string `json:"owner_id,omitempty" jsonschema:"由 Front Door 注入的可信 Owner ID"`
+}
+
+type CancelTaskOutput struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
 }
 
 type GetArtifactInput struct {
@@ -955,7 +965,50 @@ func buildServer(store *BusStore) *mcp.Server {
 		}, nil
 	})
 
-	// 5. Fetch full artifact on demand
+	// 5. Cancel a task owned by the authenticated commander.
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "cancel_task",
+		Description: "取消由当前 Owner 派发的 pending 或 in_progress 任务；取消会使当前 claim generation 失效，终态任务不可取消",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in CancelTaskInput) (*mcp.CallToolResult, CancelTaskOutput, error) {
+		taskID := strings.TrimSpace(in.TaskID)
+		ownerID := strings.TrimSpace(in.OwnerID)
+		if taskID == "" || ownerID == "" {
+			return nil, CancelTaskOutput{}, errors.New("task_id and authenticated owner_id are required")
+		}
+		store.mu.Lock()
+		defer store.mu.Unlock()
+
+		tx, err := store.db.BeginTx(ctx, nil)
+		if err != nil { return nil, CancelTaskOutput{}, err }
+		defer func() { _ = tx.Rollback() }()
+		var status string
+		if err := tx.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id=? AND owner_id=?`, taskID, ownerID).Scan(&status); err != nil {
+			if errors.Is(err, sql.ErrNoRows) { return nil, CancelTaskOutput{}, errors.New("task not found or not owned by authenticated owner") }
+			return nil, CancelTaskOutput{}, err
+		}
+		if status == "cancelled" { return nil, CancelTaskOutput{ID: taskID, Status: status}, nil }
+		if status != "pending" && status != "in_progress" {
+			return nil, CancelTaskOutput{}, fmt.Errorf("task %q is terminal (%s) and cannot be cancelled", taskID, status)
+		}
+		nowStr := formatUTC(store.currentTime())
+		res, err := tx.ExecContext(ctx, `
+			UPDATE tasks
+			SET status='cancelled', claimed_by='', lease_expires='',
+			    claim_generation=claim_generation+1, updated_at=?
+			WHERE id=? AND owner_id=? AND status IN ('pending','in_progress')
+		`, nowStr, taskID, ownerID)
+		if err != nil { return nil, CancelTaskOutput{}, err }
+		rows, err := res.RowsAffected()
+		if err != nil { return nil, CancelTaskOutput{}, err }
+		if rows != 1 { return nil, CancelTaskOutput{}, errors.New("task state changed while cancellation was being applied") }
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,owner_id,client_id,session_id,claim_generation,reason_code,occurred_at,details)
+			SELECT id,'cancelled',?,owner_id,client_id,session_id,claim_generation,'owner_cancelled',?,'task cancelled by authenticated owner'
+			FROM tasks WHERE id=?`, ownerID, nowStr, taskID); err != nil { return nil, CancelTaskOutput{}, err }
+		if err := tx.Commit(); err != nil { return nil, CancelTaskOutput{}, err }
+		return nil, CancelTaskOutput{ID: taskID, Status: "cancelled"}, nil
+	})
+
+	// 6. Fetch full artifact on demand
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_artifact",
 		Description: "按 artifact_key 读取上游 Agent 写入的完整共享产物内容",
