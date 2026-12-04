@@ -291,6 +291,9 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_task_events_owner ON task_events(owner_id, event_id)`); err != nil { _ = db.Close(); return nil, err }
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_recipient_claim ON tasks(status, routing_kind, recipient_agent_id, target_role, seq)`); err != nil { _ = db.Close(); return nil, err }
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_parent_delivery ON tasks(parent_request_id, delivery_id)`); err != nil { _ = db.Close(); return nil, err }
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_owner_seq ON tasks(owner_id, seq)`); err != nil { _ = db.Close(); return nil, err }
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_client_seq ON tasks(client_id, seq)`); err != nil { _ = db.Close(); return nil, err }
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_artifacts_task_key ON artifacts(task_id, artifact_key)`); err != nil { _ = db.Close(); return nil, err }
 	if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?), (2, ?), (3, ?), (4, ?)`, formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC())); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("record schema migration: %w", err)
@@ -759,40 +762,96 @@ func (s *BusStore) snapshotLocked(ctx context.Context) (BusStateSnapshot, error)
 }
 
 func (s *BusStore) snapshotForIdentityLocked(ctx context.Context, ownerID, clientID string) (BusStateSnapshot, error) {
-    ownerID = strings.TrimSpace(ownerID)
-    clientID = strings.TrimSpace(clientID)
-    if ownerID == "" && clientID == "" {
-        return BusStateSnapshot{}, errors.New("owner_id or client_id is required")
-    }
-    if ownerID == "*" { return s.snapshotLocked(ctx) }
-    snap, err := s.snapshotLocked(ctx)
-    if err != nil { return BusStateSnapshot{}, err }
-    filtered := make([]SlimTask, 0)
-    taskIDs := make(map[string]bool)
-    for _, task := range snap.Tasks {
-        allowed := false
-        if ownerID != "" {
-            allowed = task.OwnerID == ownerID
-        } else if clientID != "" {
-            allowed = task.ClientID == clientID
-        }
-        if allowed { filtered = append(filtered, task); taskIDs[task.ID] = true }
-    }
-    snap.Tasks = filtered
-    keys := make([]string, 0)
-    for _, key := range snap.ArtifactKeys {
-        var taskID string
-        err := s.db.QueryRowContext(ctx, `SELECT task_id FROM artifacts WHERE artifact_key = ?`, key).Scan(&taskID)
-        if err == nil && taskIDs[taskID] { keys = append(keys, key) }
-    }
-    snap.ArtifactKeys = keys
-    // Tenant clients receive only agents that have interacted with this
-    // Owner's tasks (or this Client's tasks when no Owner binding exists).
-    agents, err := s.listOwnerPresenceLocked(ctx, s.currentTime(), ownerID, clientID)
-    if err != nil { return BusStateSnapshot{}, err }
-    if agents == nil { agents = []AgentPresence{} }
-    snap.Agents = agents
-    return snap, nil
+	ownerID = strings.TrimSpace(ownerID)
+	clientID = strings.TrimSpace(clientID)
+	if ownerID == "" && clientID == "" {
+		return BusStateSnapshot{}, errors.New("owner_id or client_id is required")
+	}
+	if ownerID == "*" {
+		return s.snapshotLocked(ctx)
+	}
+
+	// Apply tenant scope in SQLite. Loading the global board and filtering it
+	// in Go makes every tenant request proportional to total database size.
+	taskQuery := `
+		SELECT id, session_id, owner_id, client_id, title, target_role, created_by, claimed_by,
+		       status, summary, artifact_key, routing_kind, recipient_agent_id, parent_request_id,
+		       delivery_id, lease_expires, claim_generation, updated_at
+		FROM tasks
+		WHERE owner_id = ?
+		ORDER BY seq ASC
+	`
+	scopeID := ownerID
+	if scopeID == "" {
+		taskQuery = strings.Replace(taskQuery, "owner_id = ?", "client_id = ?", 1)
+		scopeID = clientID
+	}
+
+	rows, err := s.db.QueryContext(ctx, taskQuery, scopeID)
+	if err != nil {
+		return BusStateSnapshot{}, err
+	}
+	tasks := make([]SlimTask, 0)
+	for rows.Next() {
+		var t SlimTask
+		if err := rows.Scan(
+			&t.ID, &t.SessionID, &t.OwnerID, &t.ClientID, &t.Title, &t.TargetRole,
+			&t.CreatedBy, &t.ClaimedBy, &t.Status, &t.Summary, &t.ArtifactKey,
+			&t.RoutingKind, &t.RecipientAgentID, &t.ParentRequestID, &t.DeliveryID,
+			&t.LeaseExpires, &t.ClaimGeneration, &t.UpdatedAt,
+		); err != nil {
+			_ = rows.Close()
+			return BusStateSnapshot{}, err
+		}
+		t.Summary = truncateRunes(t.Summary, 200)
+		tasks = append(tasks, t)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return BusStateSnapshot{}, err
+	}
+	_ = rows.Close()
+
+	// Join artifacts to their owning task in one indexed query. This replaces
+	// the previous per-artifact lookup (N+1) and preserves the old visibility
+	// rule: only artifacts attached to a task in this tenant are exposed.
+	artifactQuery := `
+		SELECT a.artifact_key
+		FROM artifacts AS a
+		INNER JOIN tasks AS t ON t.id = a.task_id
+		WHERE t.owner_id = ?
+		ORDER BY a.artifact_key ASC
+	`
+	if ownerID == "" {
+		artifactQuery = strings.Replace(artifactQuery, "t.owner_id = ?", "t.client_id = ?", 1)
+	}
+	artRows, err := s.db.QueryContext(ctx, artifactQuery, scopeID)
+	if err != nil {
+		return BusStateSnapshot{}, err
+	}
+	artifactKeys := make([]string, 0)
+	for artRows.Next() {
+		var key string
+		if err := artRows.Scan(&key); err != nil {
+			_ = artRows.Close()
+			return BusStateSnapshot{}, err
+		}
+		artifactKeys = append(artifactKeys, key)
+	}
+	if err := artRows.Err(); err != nil {
+		_ = artRows.Close()
+		return BusStateSnapshot{}, err
+	}
+	_ = artRows.Close()
+
+	agents, err := s.listOwnerPresenceLocked(ctx, s.currentTime(), ownerID, clientID)
+	if err != nil {
+		return BusStateSnapshot{}, err
+	}
+	if agents == nil {
+		agents = []AgentPresence{}
+	}
+	return BusStateSnapshot{Tasks: tasks, ArtifactKeys: artifactKeys, Agents: agents}, nil
 }
 
 func buildServer(store *BusStore) *mcp.Server {
