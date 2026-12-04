@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	_ "embed"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -169,12 +168,17 @@ type Task struct {
 	Status       string `json:"status"`
 	Summary      string `json:"summary,omitempty"`
 	ArtifactKey  string `json:"artifact_key,omitempty"`
-	LeaseExpires string `json:"lease_expires,omitempty"`
-	UpdatedAt    string `json:"updated_at"`
+	LeaseExpires    string `json:"lease_expires,omitempty"`
+	ClaimGeneration int64  `json:"claim_generation"`
+	AttemptCount    int64  `json:"attempt_count"`
+	LastError       string `json:"last_error,omitempty"`
+	UpdatedAt       string `json:"updated_at"`
 }
 
 type PostTaskInput struct {
 	SessionID   string `json:"session_id,omitempty" jsonschema:"可选：关联的业务/对话会话 ID"`
+	OwnerID     string `json:"owner_id,omitempty" jsonschema:"由 Front Door 注入的可信 Owner 标识"`
+	ClientID    string `json:"client_id,omitempty" jsonschema:"由 Front Door 注入的可信 Client 标识"`
 	Title       string `json:"title" jsonschema:"任务标题"`
 	TargetRole  string `json:"target_role" jsonschema:"负责该任务的角色，例如 researcher、coder、reviewer"`
 	Payload     string `json:"payload" jsonschema:"任务详细指令或上下文"`
@@ -200,8 +204,9 @@ type ClaimTaskOutput struct {
 }
 
 type HeartbeatTaskInput struct {
-	TaskID  string `json:"task_id" jsonschema:"正在执行的任务 ID"`
-	AgentID string `json:"agent_id" jsonschema:"当前认领该任务的 Agent ID"`
+	TaskID          string `json:"task_id" jsonschema:"正在执行的任务 ID"`
+	AgentID         string `json:"agent_id" jsonschema:"当前认领该任务的 Agent ID"`
+	ClaimGeneration int64  `json:"claim_generation,omitempty" jsonschema:"可选：本次认领返回的代次令牌；旧 Worker 仅在首次认领时可省略"`
 }
 
 type HeartbeatTaskOutput struct {
@@ -210,8 +215,9 @@ type HeartbeatTaskOutput struct {
 }
 
 type CompleteTaskInput struct {
-	TaskID      string `json:"task_id" jsonschema:"要更新的任务 ID"`
-	AgentID     string `json:"agent_id" jsonschema:"执行该任务的 Agent ID"`
+	TaskID          string `json:"task_id" jsonschema:"要更新的任务 ID"`
+	AgentID         string `json:"agent_id" jsonschema:"执行该任务的 Agent ID"`
+	ClaimGeneration int64  `json:"claim_generation" jsonschema:"本次认领返回的代次令牌"`
 	Summary     string `json:"summary" jsonschema:"简短执行摘要（建议控制在几百字内，避免撑爆下游上下文）"`
 	FullContent string `json:"full_content,omitempty" jsonschema:"可选：完整输出/报告/代码正文，存入共享产物供按需读取"`
 	ArtifactKey string `json:"artifact_key,omitempty" jsonschema:"可选：存入共享产物的键名（若未填则沿用任务预设键名）"`
@@ -226,6 +232,8 @@ type CompleteTaskOutput struct {
 
 type GetArtifactInput struct {
 	ArtifactKey string `json:"artifact_key" jsonschema:"要读取的共享产物键名"`
+	OwnerID     string `json:"owner_id,omitempty" jsonschema:"由 Front Door 注入的可信 Owner 标识"`
+	SessionID   string `json:"session_id,omitempty" jsonschema:"会话标识，仅内部 Gateway 使用"`
 }
 
 type GetArtifactOutput struct {
@@ -283,6 +291,9 @@ type BusStateOutput struct {
 
 type Client struct {
 	Name             string   `json:"name"`
+	ClientID         string   `json:"client_id,omitempty"`
+	OwnerID          string   `json:"owner_id,omitempty"`
+	AgentID          string   `json:"agent_id,omitempty"`
 	TokenHash        string   `json:"token_hash"`
 	PathSecretHash   string   `json:"path_secret_hash,omitempty"`
 	Role             string   `json:"role"`
@@ -1681,6 +1692,23 @@ func (g *Gate) pathAuthAudit(next http.Handler) http.Handler {
 
 /* ================= MCP facade (per-client filtered server) ================= */
 
+func ownerIDForClient(c Client) string {
+    if id := strings.TrimSpace(c.OwnerID); id != "" { return id }
+    if strings.EqualFold(strings.TrimSpace(c.Role), "admin") { return "*" }
+    if strings.EqualFold(strings.TrimSpace(c.Role), "commander") { return strings.TrimSpace(c.Name) }
+    return ""
+}
+
+func clientIDForClient(c Client) string {
+    if id := strings.TrimSpace(c.ClientID); id != "" { return id }
+    return strings.TrimSpace(c.Name)
+}
+
+func agentIDForClient(c Client) string {
+    if id := strings.TrimSpace(c.AgentID); id != "" { return id }
+    return clientIDForClient(c)
+}
+
 func (g *Gate) buildServer(c Client) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "universal-front-door",
@@ -1693,6 +1721,11 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Name:        "post_task",
 			Description: "向共享总线派发一个交给特定角色 Agent 处理的任务",
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in PostTaskInput) (*mcp.CallToolResult, PostTaskOutput, error) {
+			ownerID := ownerIDForClient(c)
+			if ownerID == "" { return nil, PostTaskOutput{}, errors.New("this client has no bound Owner ID") }
+			in.OwnerID = ownerID
+			in.ClientID = clientIDForClient(c)
+			in.CreatedBy = c.Name
 			out, err := forward[PostTaskInput, PostTaskOutput](ctx, b, "post_task", in)
 			return nil, out, err
 		})
@@ -1702,6 +1735,10 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Name:        "claim_next_task",
 			Description: "按角色原子认领最早一条 pending 任务（会自动回收超时未续约的卡死任务）",
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in ClaimTaskInput) (*mcp.CallToolResult, ClaimTaskOutput, error) {
+			role := strings.TrimSpace(c.Role)
+			if role == "" || strings.EqualFold(role, "commander") { return nil, ClaimTaskOutput{}, errors.New("client is not bound to a Worker role") }
+			in.Role = role
+			in.AgentID = agentIDForClient(c)
 			out, err := forward[ClaimTaskInput, ClaimTaskOutput](ctx, b, "claim_next_task", in)
 			return nil, out, err
 		})
@@ -1711,6 +1748,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Name:        "heartbeat_task",
 			Description: "为长时间运行的 in_progress 任务续期租约，防止超时被其他 Agent 回收",
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in HeartbeatTaskInput) (*mcp.CallToolResult, HeartbeatTaskOutput, error) {
+			in.AgentID = agentIDForClient(c)
 			out, err := forward[HeartbeatTaskInput, HeartbeatTaskOutput](ctx, b, "heartbeat_task", in)
 			return nil, out, err
 		})
@@ -1720,6 +1758,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Name:        "complete_task",
 			Description: "提交任务短摘要；如有长正文/大产物，请传入 full_content 与 artifact_key 供下游按需读取",
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in CompleteTaskInput) (*mcp.CallToolResult, CompleteTaskOutput, error) {
+			in.AgentID = agentIDForClient(c)
 			out, err := forward[CompleteTaskInput, CompleteTaskOutput](ctx, b, "complete_task", in)
 			return nil, out, err
 		})
@@ -1729,6 +1768,10 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Name:        "get_artifact",
 			Description: "按 artifact_key 读取上游 Agent 写入的完整共享产物内容",
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in GetArtifactInput) (*mcp.CallToolResult, GetArtifactOutput, error) {
+			ownerID := ownerIDForClient(c)
+			if ownerID == "" { return nil, GetArtifactOutput{}, errors.New("this client has no bound Owner ID") }
+			in.OwnerID = ownerID
+			in.SessionID = ""
 			out, err := forward[GetArtifactInput, GetArtifactOutput](ctx, b, "get_artifact", in)
 			return nil, out, err
 		})
@@ -1748,7 +1791,9 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Description: "读取共享总线的任务概况：按状态计数、最近任务（ID/标题/目标角色/状态）与可用产物键列表",
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in BusStateInput) (*mcp.CallToolResult, BusStateOutput, error) {
-			text, err := b.ReadState(ctx)
+			ownerID := ownerIDForClient(c)
+			if ownerID == "" { return nil, BusStateOutput{}, errors.New("this client has no bound Owner ID") }
+			text, err := b.CallTool(ctx, "bus_state", map[string]any{"owner_id": ownerID})
 			if err != nil {
 				return nil, BusStateOutput{}, err
 			}
@@ -1796,7 +1841,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			return nil, out, nil
 		})
 	}
-	if c.allowsResource("bus://state") {
+	if c.allowsResource("bus://state") && strings.EqualFold(strings.TrimSpace(c.Role), "admin") {
 		server.AddResource(&mcp.Resource{
 			URI:         "bus://state",
 			Name:        "agent-bus-state",
@@ -1890,6 +1935,9 @@ func gatectlAdd(args []string) error {
 	fs := flag.NewFlagSet("gatectl add", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	role := fs.String("role", "", "client role, e.g. commander")
+	clientID := fs.String("client-id", "", "stable Client ID; defaults to client name")
+	ownerID := fs.String("owner-id", "", "stable human Owner ID for owner-facing clients")
+	agentID := fs.String("agent-id", "", "stable Agent ID for worker clients")
 	tools := fs.String("tools", "", "comma-separated allowed tools")
 	resources := fs.String("resources", "", "comma-separated allowed resources")
 	registryPath := fs.String("registry", defaultRegistryPath(), "registry JSON path")
@@ -1903,8 +1951,17 @@ func gatectlAdd(args []string) error {
 	}
 	token := hex.EncodeToString(raw)
 	enabled := true
+	resolvedOwnerID := strings.TrimSpace(*ownerID)
+	if resolvedOwnerID == "" && strings.EqualFold(strings.TrimSpace(*role), "commander") { resolvedOwnerID = name }
+	resolvedAgentID := strings.TrimSpace(*agentID)
+	if resolvedAgentID == "" && strings.TrimSpace(*role) != "" && !strings.EqualFold(strings.TrimSpace(*role), "commander") { resolvedAgentID = name }
+	resolvedClientID := strings.TrimSpace(*clientID)
+	if resolvedClientID == "" { resolvedClientID = name }
 	client := Client{
 		Name:             name,
+		ClientID:         resolvedClientID,
+		OwnerID:          resolvedOwnerID,
+		AgentID:          resolvedAgentID,
 		TokenHash:        hashToken(token),
 		Role:             *role,
 		AllowedTools:     splitList(*tools),
@@ -1956,6 +2013,8 @@ func gatectlPathSecret(args []string) error {
 	fs := flag.NewFlagSet("gatectl path-secret", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	role := fs.String("role", "commander", "client role, e.g. commander")
+	clientID := fs.String("client-id", "", "stable Client ID; defaults to client name")
+	ownerID := fs.String("owner-id", "", "stable human Owner ID for this owner-facing client")
 	tools := fs.String("tools", "", "comma-separated allowed tools")
 	resources := fs.String("resources", "", "comma-separated allowed resources")
 	registryPath := fs.String("registry", defaultRegistryPath(), "registry JSON path")
@@ -1977,8 +2036,14 @@ func gatectlPathSecret(args []string) error {
 	}
 	secret := base64.RawURLEncoding.EncodeToString(raw)
 	enabled := true
+	resolvedOwnerID := strings.TrimSpace(*ownerID)
+	if resolvedOwnerID == "" && strings.EqualFold(strings.TrimSpace(*role), "commander") { resolvedOwnerID = name }
+	resolvedClientID := strings.TrimSpace(*clientID)
+	if resolvedClientID == "" { resolvedClientID = name }
 	client := Client{
 		Name:             name,
+		ClientID:         resolvedClientID,
+		OwnerID:          resolvedOwnerID,
 		PathSecretHash:   hashToken(secret),
 		Role:             *role,
 		AllowedTools:     splitList(*tools),
@@ -2016,13 +2081,19 @@ func gatectlPathSecret(args []string) error {
 
 /* ================= main ================= */
 
-// faviconPNG is the gate's icon, served at /favicon.ico and /logo.png.
-// Added 2026-11-24 (iconfix): ChatGPT's plugin-creation validation names
-// "icon" among the settings it checks, and this origin previously 404'd
-// both / and /favicon.ico.
-//
-//go:embed favicon.png
-var faviconPNG []byte
+// faviconPNG is a tiny valid PNG fallback served at /favicon.ico and /logo.png.
+// Keeping the fallback in source makes clean clones build without an external asset.
+var faviconPNG = []byte{
+	0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+	0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+	0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+	0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+	0x89, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41,
+	0x54, 0x78, 0x9c, 0x63, 0x60, 0x00, 0x02, 0x00,
+	0x00, 0x05, 0x00, 0x01, 0xa5, 0xf6, 0x45, 0x40,
+	0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+	0xae, 0x42, 0x60, 0x82,
+}
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "gatectl" {

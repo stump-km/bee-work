@@ -115,27 +115,7 @@ func (b *Bus) CallTool(ctx context.Context, name string, args map[string]any) (s
 }
 
 func (b *Bus) ReadState(ctx context.Context) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	var last error
-	for i := 0; i < 2; i++ {
-		cs, err := b.sess()
-		if err != nil {
-			last = err
-			continue
-		}
-		r, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "bus://state"})
-		if err != nil {
-			last = err
-			b.reset()
-			continue
-		}
-		if len(r.Contents) == 0 {
-			return "", fmt.Errorf("empty bus://state")
-		}
-		return r.Contents[0].Text, nil
-	}
-	return "", last
+	return b.CallTool(ctx, "bus_state", map[string]any{"client_id": "chat-gateway"})
 }
 
 /* ============ 2. 与 bus 真实格式对应的类型与解析 ============ */
@@ -155,6 +135,7 @@ func (b *Bus) PostTask(ctx context.Context, sid, role, title, payload, artifactK
 		"payload":      payload,
 		"artifact_key": artifactKey,
 		"created_by":   "chat-gateway",
+		"client_id":    "chat-gateway",
 	}
 	if sid != "" {
 		args["session_id"] = sid
@@ -181,8 +162,8 @@ type Artifact struct {
 	UpdatedAt   string `json:"updated_at"`
 }
 
-func (b *Bus) GetArtifact(ctx context.Context, key string) (*Artifact, error) {
-	out, err := b.CallTool(ctx, "get_artifact", map[string]any{"artifact_key": key})
+func (b *Bus) GetArtifact(ctx context.Context, key, sessionID string) (*Artifact, error) {
+	out, err := b.CallTool(ctx, "get_artifact", map[string]any{"artifact_key": key, "session_id": sessionID})
 	if err != nil {
 		return nil, err
 	}
@@ -332,6 +313,7 @@ type Turn struct{ Role, Text string } // "user" / "assistant"
 
 type Job struct {
 	ID, TaskID, Status, Reply string // Status: running / done / failed / timeout
+	SessionID                 string // owner session; never exposed to other sessions
 }
 
 type Gateway struct {
@@ -411,7 +393,7 @@ func (g *Gateway) Submit(sid, text string, done func(Job)) (string, error) {
 		return "", fmt.Errorf("还有任务在处理中，请稍后再发")
 	}
 	g.running[sid]++
-	j := &Job{ID: rid(), Status: "running"}
+	j := &Job{ID: rid(), Status: "running", SessionID: sid}
 	g.jobs[j.ID] = j
 	g.mu.Unlock()
 
@@ -457,7 +439,7 @@ func (g *Gateway) run(sid, role, msg string, j *Job) {
 		if t.ArtifactKey != "" {
 			key = t.ArtifactKey
 		}
-		if a, err := g.bus.GetArtifact(ctx, key); err != nil {
+		if a, err := g.bus.GetArtifact(ctx, key, sid); err != nil {
 			log.Println("get_artifact failed:", pr.ID, err)
 		} else if a.Found && strings.TrimSpace(a.Content) != "" {
 			reply = a.Content
@@ -511,10 +493,11 @@ func cut(s string, n int) string {
 /* ============ 6. 网页对话接口 ============ */
 
 type Web struct {
-	g        *Gateway
-	code     string
-	mu       sync.Mutex
-	sessions map[string]bool
+	g            *Gateway
+	code         string
+	cookieSecure bool
+	mu           sync.Mutex
+	sessions     map[string]bool
 }
 
 // 返回的 session_id 是 cookie 的哈希，不能直接用 cookie 值：
@@ -559,7 +542,7 @@ func (w *Web) routes() http.Handler {
 		w.sessions[id] = true
 		w.mu.Unlock()
 		http.SetCookie(rw, &http.Cookie{Name: "sid", Value: id, Path: "/", HttpOnly: true,
-			Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: 7 * 86400})
+			Secure: w.cookieSecure, SameSite: http.SameSiteLaxMode, MaxAge: 7 * 86400})
 		writeJSON(rw, 200, map[string]string{"ok": "1"})
 	})
 	mux.HandleFunc("POST /api/chat", func(rw http.ResponseWriter, r *http.Request) {
@@ -578,12 +561,14 @@ func (w *Web) routes() http.Handler {
 		writeJSON(rw, 200, map[string]string{"job_id": id})
 	})
 	mux.HandleFunc("GET /api/jobs/{id}", func(rw http.ResponseWriter, r *http.Request) {
-		if _, ok := w.sid(r); !ok {
+		sid, ok := w.sid(r)
+		if !ok {
 			writeJSON(rw, 401, map[string]string{"error": "未登录"})
 			return
 		}
 		j := w.g.Job(r.PathValue("id"))
-		if j == nil {
+		if j == nil || j.SessionID != sid {
+			// A foreign job is indistinguishable from a missing job to prevent ID enumeration.
 			writeJSON(rw, 404, map[string]string{"error": "not found"})
 			return
 		}
@@ -630,7 +615,8 @@ func main() {
 
 	// v1 web-only: no Telegram startup (see section 5 note).
 
-	web := &Web{g: g, code: webCode, sessions: map[string]bool{}}
+	cookieSecure := strings.ToLower(strings.TrimSpace(os.Getenv("COOKIE_SECURE"))) != "false"
+	web := &Web{g: g, code: webCode, cookieSecure: cookieSecure, sessions: map[string]bool{}}
 	addr := os.Getenv("LISTEN")
 	if addr == "" {
 		addr = "127.0.0.1:9000"

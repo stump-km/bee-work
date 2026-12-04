@@ -22,6 +22,8 @@ import (
 type Task struct {
 	ID           string `json:"id"`
 	SessionID    string `json:"session_id,omitempty"`
+	OwnerID      string `json:"owner_id,omitempty"`
+	ClientID     string `json:"client_id,omitempty"`
 	Title        string `json:"title"`
 	TargetRole   string `json:"target_role"`
 	Payload      string `json:"payload"`
@@ -30,8 +32,11 @@ type Task struct {
 	Status       string `json:"status"` // pending | in_progress | completed | failed
 	Summary      string `json:"summary,omitempty"`
 	ArtifactKey  string `json:"artifact_key,omitempty"`
-	LeaseExpires string `json:"lease_expires,omitempty"`
-	UpdatedAt    string `json:"updated_at"`
+	LeaseExpires    string `json:"lease_expires,omitempty"`
+	ClaimGeneration int64  `json:"claim_generation"`
+	AttemptCount    int64  `json:"attempt_count"`
+	LastError       string `json:"last_error,omitempty"`
+	UpdatedAt       string `json:"updated_at"`
 }
 
 type BusStore struct {
@@ -54,6 +59,8 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		seq INTEGER PRIMARY KEY AUTOINCREMENT,
 		id TEXT NOT NULL UNIQUE,
 		session_id TEXT NOT NULL DEFAULT '',
+		owner_id TEXT NOT NULL DEFAULT '',
+		client_id TEXT NOT NULL DEFAULT '',
 		title TEXT NOT NULL,
 		target_role TEXT NOT NULL,
 		payload TEXT NOT NULL,
@@ -63,11 +70,49 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		summary TEXT NOT NULL DEFAULT '',
 		artifact_key TEXT NOT NULL DEFAULT '',
 		lease_expires TEXT NOT NULL DEFAULT '',
+		claim_generation INTEGER NOT NULL DEFAULT 0,
+		attempt_count INTEGER NOT NULL DEFAULT 0,
+		last_error TEXT NOT NULL DEFAULT '',
 		updated_at TEXT NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS task_events (
+		event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+		task_id TEXT NOT NULL,
+		event_type TEXT NOT NULL,
+		actor_id TEXT NOT NULL DEFAULT '',
+		owner_id TEXT NOT NULL DEFAULT '',
+		client_id TEXT NOT NULL DEFAULT '',
+		session_id TEXT NOT NULL DEFAULT '',
+		claim_generation INTEGER NOT NULL DEFAULT 0,
+		reason_code TEXT NOT NULL DEFAULT '',
+		occurred_at TEXT NOT NULL,
+		details TEXT NOT NULL DEFAULT ''
+	);
+	CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, event_id);
+	CREATE TRIGGER IF NOT EXISTS task_events_no_update BEFORE UPDATE ON task_events BEGIN SELECT RAISE(ABORT, 'task_events is append-only'); END;
+	CREATE TRIGGER IF NOT EXISTS task_events_no_delete BEFORE DELETE ON task_events BEGIN SELECT RAISE(ABORT, 'task_events is append-only'); END;
+
+	CREATE TABLE IF NOT EXISTS schema_migrations (
+		version INTEGER PRIMARY KEY,
+		applied_at TEXT NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS completion_receipts (
+		idempotency_key TEXT PRIMARY KEY,
+		task_id TEXT NOT NULL,
+		claim_generation INTEGER NOT NULL,
+		actor_id TEXT NOT NULL,
+		status TEXT NOT NULL,
+		artifact_key TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL
 	);
 
 	CREATE TABLE IF NOT EXISTS artifacts (
 		artifact_key TEXT PRIMARY KEY,
+		task_id TEXT NOT NULL DEFAULT '',
+		owner_id TEXT NOT NULL DEFAULT '',
+		session_id TEXT NOT NULL DEFAULT '',
 		content TEXT NOT NULL,
 		updated_at TEXT NOT NULL
 	);
@@ -108,6 +153,80 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		}
 	}
 
+	// P1 migration: add fencing and attempt metadata to databases created by earlier versions.
+	taskColumns := map[string]bool{}
+	trows, terr := db.Query(`PRAGMA table_info(tasks)`)
+	if terr != nil { _ = db.Close(); return nil, terr }
+	for trows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := trows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil { _ = trows.Close(); _ = db.Close(); return nil, err }
+		taskColumns[name] = true
+	}
+	if err := trows.Err(); err != nil { _ = trows.Close(); _ = db.Close(); return nil, err }
+	_ = trows.Close()
+	for name, ddl := range map[string]string{
+		"claim_generation": `ALTER TABLE tasks ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0`,
+		"attempt_count": `ALTER TABLE tasks ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0`,
+		"last_error": `ALTER TABLE tasks ADD COLUMN last_error TEXT NOT NULL DEFAULT ''`,
+		"owner_id": `ALTER TABLE tasks ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''`,
+		"client_id": `ALTER TABLE tasks ADD COLUMN client_id TEXT NOT NULL DEFAULT ''`,
+	} {
+		if !taskColumns[name] {
+			if _, err := db.Exec(ddl); err != nil { _ = db.Close(); return nil, fmt.Errorf("migrate tasks.%s: %w", name, err) }
+		}
+	}
+
+	eventColumns := map[string]bool{}
+	eventRows, err := db.Query(`PRAGMA table_info(task_events)`)
+	if err != nil { _ = db.Close(); return nil, err }
+	for eventRows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := eventRows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil { _ = eventRows.Close(); _ = db.Close(); return nil, err }
+		eventColumns[name] = true
+	}
+	if err := eventRows.Err(); err != nil { _ = eventRows.Close(); _ = db.Close(); return nil, err }
+	_ = eventRows.Close()
+	for name, ddl := range map[string]string{
+		"owner_id": `ALTER TABLE task_events ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''`,
+		"client_id": `ALTER TABLE task_events ADD COLUMN client_id TEXT NOT NULL DEFAULT ''`,
+		"session_id": `ALTER TABLE task_events ADD COLUMN session_id TEXT NOT NULL DEFAULT ''`,
+		"reason_code": `ALTER TABLE task_events ADD COLUMN reason_code TEXT NOT NULL DEFAULT ''`,
+	} {
+		if !eventColumns[name] { if _, err := db.Exec(ddl); err != nil { _ = db.Close(); return nil, fmt.Errorf("migrate task_events.%s: %w", name, err) } }
+	}
+
+	artifactColumns := map[string]bool{}
+	arows, err := db.Query(`PRAGMA table_info(artifacts)`)
+	if err != nil { _ = db.Close(); return nil, err }
+	for arows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := arows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil { _ = arows.Close(); _ = db.Close(); return nil, err }
+		artifactColumns[name] = true
+	}
+	if err := arows.Err(); err != nil { _ = arows.Close(); _ = db.Close(); return nil, err }
+	_ = arows.Close()
+	for name, ddl := range map[string]string{
+		"task_id": `ALTER TABLE artifacts ADD COLUMN task_id TEXT NOT NULL DEFAULT ''`,
+		"owner_id": `ALTER TABLE artifacts ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''`,
+		"session_id": `ALTER TABLE artifacts ADD COLUMN session_id TEXT NOT NULL DEFAULT ''`,
+	} {
+		if !artifactColumns[name] {
+			if _, err := db.Exec(ddl); err != nil { _ = db.Close(); return nil, fmt.Errorf("migrate artifacts.%s: %w", name, err) }
+		}
+	}
+
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_task_events_owner ON task_events(owner_id, event_id)`); err != nil { _ = db.Close(); return nil, err }
+	if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?), (2, ?)`, formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC())); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("record schema migration: %w", err)
+	}
+
 	return &BusStore{
 		db:          db,
 		leaseTTL:    leaseTTL,
@@ -125,17 +244,31 @@ func formatUTC(t time.Time) string {
 
 func (s *BusStore) reclaimExpiredLeasesLocked(ctx context.Context, now time.Time) error {
 	nowStr := formatUTC(now)
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE tasks
-		SET status = 'pending',
-		    claimed_by = '',
-		    lease_expires = '',
-		    updated_at = ?
-		WHERE status = 'in_progress'
-		  AND lease_expires != ''
-		  AND lease_expires < ?
-	`, nowStr, nowStr)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil { return err }
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `SELECT id, claim_generation, claimed_by, owner_id, client_id, session_id FROM tasks WHERE status = 'in_progress' AND lease_expires != '' AND lease_expires < ? ORDER BY seq ASC`, nowStr)
+	if err != nil { return err }
+	type expiredTask struct { id string; generation int64; owner string; ownerID string; clientID string; sessionID string }
+	var expired []expiredTask
+	for rows.Next() {
+		var item expiredTask
+		if err := rows.Scan(&item.id, &item.generation, &item.owner, &item.ownerID, &item.clientID, &item.sessionID); err != nil { _ = rows.Close(); return err }
+		expired = append(expired, item)
+	}
+	if err := rows.Err(); err != nil { _ = rows.Close(); return err }
+	_ = rows.Close()
+	for _, item := range expired {
+		res, err := tx.ExecContext(ctx, `UPDATE tasks SET status='pending', claimed_by='', lease_expires='', claim_generation=claim_generation+1, last_error='lease_expired', updated_at=? WHERE id=? AND status='in_progress' AND claim_generation=? AND lease_expires < ?`, nowStr, item.id, item.generation, nowStr)
+		if err != nil { return err }
+		n, err := res.RowsAffected()
+		if err != nil { return err }
+		if n == 1 {
+			_, err = tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,owner_id,client_id,session_id,claim_generation,reason_code,occurred_at,details) VALUES(?,?,?,?,?,?,?,?,?,?)`, item.id, "lease_expired", item.owner, item.ownerID, item.clientID, item.sessionID, item.generation+1, "lease_expired", nowStr, "expired lease reclaimed")
+			if err != nil { return err }
+		}
+	}
+	return tx.Commit()
 }
 
 // --- Presence Registry ---
@@ -239,6 +372,8 @@ func (s *BusStore) listPresenceLocked(ctx context.Context, now time.Time) ([]Age
 
 type PostTaskInput struct {
 	SessionID   string `json:"session_id,omitempty" jsonschema:"可选：关联的业务/对话会话 ID"`
+	OwnerID     string `json:"owner_id,omitempty" jsonschema:"可信的人类 Owner 标识，由 Front Door 注入"`
+	ClientID    string `json:"client_id,omitempty" jsonschema:"可信调用 Client 标识，由 Front Door 注入"`
 	Title       string `json:"title" jsonschema:"任务标题"`
 	TargetRole  string `json:"target_role" jsonschema:"负责该任务的角色，例如 researcher、coder、reviewer"`
 	Payload     string `json:"payload" jsonschema:"任务详细指令或上下文"`
@@ -264,8 +399,9 @@ type ClaimTaskOutput struct {
 }
 
 type HeartbeatTaskInput struct {
-	TaskID  string `json:"task_id" jsonschema:"正在执行的任务 ID"`
-	AgentID string `json:"agent_id" jsonschema:"当前认领该任务的 Agent ID"`
+	TaskID          string `json:"task_id" jsonschema:"正在执行的任务 ID"`
+	AgentID         string `json:"agent_id" jsonschema:"当前认领该任务的 Agent ID"`
+	ClaimGeneration int64  `json:"claim_generation,omitempty" jsonschema:"可选：本次认领返回的代次令牌；旧 Worker 仅在首次认领时可省略"`
 }
 
 type HeartbeatTaskOutput struct {
@@ -274,8 +410,9 @@ type HeartbeatTaskOutput struct {
 }
 
 type CompleteTaskInput struct {
-	TaskID      string `json:"task_id" jsonschema:"要更新的任务 ID"`
-	AgentID     string `json:"agent_id" jsonschema:"执行该任务的 Agent ID"`
+	TaskID          string `json:"task_id" jsonschema:"要更新的任务 ID"`
+	AgentID         string `json:"agent_id" jsonschema:"执行该任务的 Agent ID"`
+	ClaimGeneration int64  `json:"claim_generation,omitempty" jsonschema:"可选：本次认领返回的代次令牌；旧 Worker 仅在首次认领时可省略"`
 	Summary     string `json:"summary" jsonschema:"简短执行摘要（建议控制在几百字内，避免撑爆下游上下文）"`
 	FullContent string `json:"full_content,omitempty" jsonschema:"可选：完整输出/报告/代码正文，存入共享产物供按需读取"`
 	ArtifactKey string `json:"artifact_key,omitempty" jsonschema:"可选：存入共享产物的键名（若未填则沿用任务预设键名）"`
@@ -290,6 +427,8 @@ type CompleteTaskOutput struct {
 
 type GetArtifactInput struct {
 	ArtifactKey string `json:"artifact_key" jsonschema:"要读取的共享产物键名"`
+	OwnerID     string `json:"owner_id,omitempty" jsonschema:"授权 Owner 标识"`
+	SessionID   string `json:"session_id,omitempty" jsonschema:"授权 Session 标识"`
 }
 
 type GetArtifactOutput struct {
@@ -314,7 +453,10 @@ type PingPresenceOutput struct {
 // (full task text is fetched via claim/get flows, not the board), and
 // the summary truncated to at most 200 characters.
 type SlimTask struct {
-	ID           string `json:"id"`
+	ID              string `json:"id"`
+	OwnerID         string `json:"owner_id,omitempty"`
+	ClientID        string `json:"client_id,omitempty"`
+	ClaimGeneration int64  `json:"claim_generation"`
 	SessionID    string `json:"session_id,omitempty"`
 	Title        string `json:"title"`
 	TargetRole   string `json:"target_role"`
@@ -335,7 +477,10 @@ type BusStateSnapshot struct {
 	Agents       []AgentPresence `json:"agents"`
 }
 
-type BusStateInput struct{}
+type BusStateInput struct {
+	OwnerID  string `json:"owner_id,omitempty" jsonschema:"Front Door 注入的可信 Owner ID"`
+	ClientID string `json:"client_id,omitempty" jsonschema:"内部服务的可信 Client ID"`
+}
 
 func truncateRunes(s string, n int) string {
 	r := []rune(s)
@@ -348,7 +493,7 @@ func truncateRunes(s string, n int) string {
 // snapshotLocked builds the slim state snapshot. Callers must hold s.mu.
 func (s *BusStore) snapshotLocked(ctx context.Context) (BusStateSnapshot, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, session_id, title, target_role, created_by, claimed_by, status, summary, artifact_key, lease_expires, updated_at
+		SELECT id, session_id, owner_id, client_id, title, target_role, created_by, claimed_by, status, summary, artifact_key, lease_expires, claim_generation, updated_at
 		FROM tasks
 		ORDER BY seq ASC
 	`)
@@ -359,9 +504,9 @@ func (s *BusStore) snapshotLocked(ctx context.Context) (BusStateSnapshot, error)
 	for rows.Next() {
 		var t SlimTask
 		if err := rows.Scan(
-			&t.ID, &t.SessionID, &t.Title, &t.TargetRole,
+			&t.ID, &t.SessionID, &t.OwnerID, &t.ClientID, &t.Title, &t.TargetRole,
 			&t.CreatedBy, &t.ClaimedBy, &t.Status, &t.Summary,
-			&t.ArtifactKey, &t.LeaseExpires, &t.UpdatedAt,
+			&t.ArtifactKey, &t.LeaseExpires, &t.ClaimGeneration, &t.UpdatedAt,
 		); err != nil {
 			_ = rows.Close()
 			return BusStateSnapshot{}, err
@@ -409,6 +554,38 @@ func (s *BusStore) snapshotLocked(ctx context.Context) (BusStateSnapshot, error)
 	}, nil
 }
 
+func (s *BusStore) snapshotForIdentityLocked(ctx context.Context, ownerID, clientID string) (BusStateSnapshot, error) {
+    ownerID = strings.TrimSpace(ownerID)
+    clientID = strings.TrimSpace(clientID)
+    if ownerID == "" && clientID == "" {
+        return BusStateSnapshot{}, errors.New("owner_id or client_id is required")
+    }
+    if ownerID == "*" { return s.snapshotLocked(ctx) }
+    snap, err := s.snapshotLocked(ctx)
+    if err != nil { return BusStateSnapshot{}, err }
+    filtered := make([]SlimTask, 0)
+    taskIDs := make(map[string]bool)
+    for _, task := range snap.Tasks {
+        allowed := false
+        if ownerID != "" && task.OwnerID == ownerID { allowed = true }
+        if clientID != "" && task.ClientID == clientID { allowed = true }
+        if allowed { filtered = append(filtered, task); taskIDs[task.ID] = true }
+    }
+    snap.Tasks = filtered
+    keys := make([]string, 0)
+    for _, key := range snap.ArtifactKeys {
+        var taskID string
+        err := s.db.QueryRowContext(ctx, `SELECT task_id FROM artifacts WHERE artifact_key = ?`, key).Scan(&taskID)
+        if err == nil && taskIDs[taskID] { keys = append(keys, key) }
+    }
+    snap.ArtifactKeys = keys
+    // Presence is a team-wide operational view. Do not leak the roster through
+    // a tenant-scoped task-board query; a dedicated authorized roster API can
+    // expose it later.
+    snap.Agents = []AgentPresence{}
+    return snap, nil
+}
+
 func buildServer(store *BusStore) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "multi-agent-bus",
@@ -446,9 +623,9 @@ func buildServer(store *BusStore) *mcp.Server {
 		defer func() { _ = tx.Rollback() }()
 
 		res, err := tx.ExecContext(ctx, `
-			INSERT INTO tasks (id, session_id, title, target_role, payload, created_by, status, artifact_key, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-		`, tempID, strings.TrimSpace(in.SessionID), title, role, in.Payload, creator, strings.TrimSpace(in.ArtifactKey), nowStr)
+			INSERT INTO tasks (id, session_id, owner_id, client_id, title, target_role, payload, created_by, status, artifact_key, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+		`, tempID, strings.TrimSpace(in.SessionID), strings.TrimSpace(in.OwnerID), strings.TrimSpace(in.ClientID), title, role, in.Payload, creator, strings.TrimSpace(in.ArtifactKey), nowStr)
 		if err != nil {
 			return nil, PostTaskOutput{}, err
 		}
@@ -463,6 +640,9 @@ func buildServer(store *BusStore) *mcp.Server {
 			return nil, PostTaskOutput{}, err
 		}
 
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,owner_id,client_id,session_id,claim_generation,reason_code,occurred_at,details) VALUES(?,?,?,?,?,?,?,?,?,?)`, id, "created", creator, strings.TrimSpace(in.OwnerID), strings.TrimSpace(in.ClientID), strings.TrimSpace(in.SessionID), 0, "task_created", nowStr, "task created"); err != nil {
+			return nil, PostTaskOutput{}, err
+		}
 		if err := tx.Commit(); err != nil {
 			return nil, PostTaskOutput{}, err
 		}
@@ -495,15 +675,15 @@ func buildServer(store *BusStore) *mcp.Server {
 
 		var t Task
 		err := store.db.QueryRowContext(ctx, `
-			SELECT id, session_id, title, target_role, payload, created_by, claimed_by, status, summary, artifact_key, lease_expires, updated_at
+			SELECT id, session_id, owner_id, client_id, title, target_role, payload, created_by, claimed_by, status, summary, artifact_key, lease_expires, claim_generation, attempt_count, last_error, updated_at
 			FROM tasks
 			WHERE status = 'pending' AND target_role = ?
 			ORDER BY seq ASC
 			LIMIT 1
 		`, role).Scan(
-			&t.ID, &t.SessionID, &t.Title, &t.TargetRole, &t.Payload,
+			&t.ID, &t.SessionID, &t.OwnerID, &t.ClientID, &t.Title, &t.TargetRole, &t.Payload,
 			&t.CreatedBy, &t.ClaimedBy, &t.Status, &t.Summary,
-			&t.ArtifactKey, &t.LeaseExpires, &t.UpdatedAt,
+			&t.ArtifactKey, &t.LeaseExpires, &t.ClaimGeneration, &t.AttemptCount, &t.LastError, &t.UpdatedAt,
 		)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ClaimTaskOutput{
@@ -518,11 +698,19 @@ func buildServer(store *BusStore) *mcp.Server {
 		leaseExp := formatUTC(now.Add(store.leaseTTL))
 		nowStr := formatUTC(now)
 
-		res, err := store.db.ExecContext(ctx, `
+		tx, err := store.db.BeginTx(ctx, nil)
+		if err != nil {
+			return nil, ClaimTaskOutput{}, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		res, err := tx.ExecContext(ctx, `
 			UPDATE tasks
 			SET status = 'in_progress',
 			    claimed_by = ?,
 			    lease_expires = ?,
+			    claim_generation = claim_generation + 1,
+			    attempt_count = attempt_count + 1,
+			    last_error = '',
 			    updated_at = ?
 			WHERE id = ? AND status = 'pending'
 		`, agentID, leaseExp, nowStr, t.ID)
@@ -539,10 +727,18 @@ func buildServer(store *BusStore) *mcp.Server {
 				Message: "task was claimed concurrently, please retry",
 			}, nil
 		}
-
+		t.ClaimGeneration++
+		t.AttemptCount++
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,owner_id,client_id,session_id,claim_generation,reason_code,occurred_at,details) VALUES(?,?,?,?,?,?,?,?,?,?)`, t.ID, "claimed", agentID, t.OwnerID, t.ClientID, t.SessionID, t.ClaimGeneration, "task_claimed", nowStr, "task claimed"); err != nil {
+			return nil, ClaimTaskOutput{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, ClaimTaskOutput{}, err
+		}
 		t.Status = "in_progress"
 		t.ClaimedBy = agentID
 		t.LeaseExpires = leaseExp
+		t.LastError = ""
 		t.UpdatedAt = nowStr
 
 		// Claiming is proof of life: refresh the claimer's presence row.
@@ -568,6 +764,14 @@ func buildServer(store *BusStore) *mcp.Server {
 		store.mu.Lock()
 		defer store.mu.Unlock()
 
+		generation := in.ClaimGeneration
+		if generation <= 0 {
+			var attempts int64
+			err := store.db.QueryRowContext(ctx, `SELECT claim_generation, attempt_count FROM tasks WHERE id=? AND status='in_progress' AND claimed_by=?`, taskID, agentID).Scan(&generation, &attempts)
+			if err != nil || attempts != 1 {
+				return nil, HeartbeatTaskOutput{}, errors.New("claim_generation is required after the first claim attempt")
+			}
+		}
 		now := time.Now().UTC()
 		leaseExp := formatUTC(now.Add(store.leaseTTL))
 		nowStr := formatUTC(now)
@@ -576,7 +780,8 @@ func buildServer(store *BusStore) *mcp.Server {
 			UPDATE tasks
 			SET lease_expires = ?, updated_at = ?
 			WHERE id = ? AND status = 'in_progress' AND claimed_by = ?
-		`, leaseExp, nowStr, taskID, agentID)
+			  AND claim_generation = ? AND lease_expires > ?
+		`, leaseExp, nowStr, taskID, agentID, generation, nowStr)
 		if err != nil {
 			return nil, HeartbeatTaskOutput{}, err
 		}
@@ -611,105 +816,75 @@ func buildServer(store *BusStore) *mcp.Server {
 		store.mu.Lock()
 		defer store.mu.Unlock()
 
-		var existingArtifactKey, statusNow, claimedNow string
-		err := store.db.QueryRowContext(ctx, `
-			SELECT artifact_key, status, claimed_by FROM tasks WHERE id = ?
-		`, taskID).Scan(&existingArtifactKey, &statusNow, &claimedNow)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, CompleteTaskOutput{}, fmt.Errorf("task %q not found", taskID)
+		generationToken := in.ClaimGeneration
+		if generationToken <= 0 {
+			var attempts int64
+			err := store.db.QueryRowContext(ctx, `SELECT claim_generation, attempt_count FROM tasks WHERE id=? AND claimed_by=?`, taskID, agentID).Scan(&generationToken, &attempts)
+			if err != nil || attempts != 1 {
+				return nil, CompleteTaskOutput{}, errors.New("claim_generation is required after the first claim attempt")
+			}
 		}
-		if err != nil {
-			return nil, CompleteTaskOutput{}, err
+		now := time.Now().UTC()
+		nowStr := formatUTC(now)
+		idempotencyKey := fmt.Sprintf("%s:%d:complete", taskID, generationToken)
+		var receiptActor, receiptStatus, receiptArtifact string
+		receiptErr := store.db.QueryRowContext(ctx, `SELECT actor_id, status, artifact_key FROM completion_receipts WHERE idempotency_key = ?`, idempotencyKey).Scan(&receiptActor, &receiptStatus, &receiptArtifact)
+		if receiptErr == nil {
+			if receiptActor != agentID { return nil, CompleteTaskOutput{}, errors.New("completion receipt belongs to another agent") }
+			return nil, CompleteTaskOutput{ID: taskID, Status: receiptStatus, ArtifactKey: receiptArtifact}, nil
 		}
-
-		if statusNow == "in_progress" && claimedNow != "" && claimedNow != agentID {
-			return nil, CompleteTaskOutput{}, fmt.Errorf("task %q is currently claimed by %q", taskID, claimedNow)
+		if !errors.Is(receiptErr, sql.ErrNoRows) { return nil, CompleteTaskOutput{}, receiptErr }
+		var existingArtifactKey, statusNow, claimedNow, leaseExpires, ownerID, clientID, sessionID string
+		var generation int64
+		err := store.db.QueryRowContext(ctx, `SELECT artifact_key, status, claimed_by, claim_generation, lease_expires, owner_id, client_id, session_id FROM tasks WHERE id = ?`, taskID).Scan(&existingArtifactKey, &statusNow, &claimedNow, &generation, &leaseExpires, &ownerID, &clientID, &sessionID)
+		if errors.Is(err, sql.ErrNoRows) { return nil, CompleteTaskOutput{}, fmt.Errorf("task %q not found", taskID) }
+		if err != nil { return nil, CompleteTaskOutput{}, err }
+		if statusNow != "in_progress" || claimedNow != agentID || generation != generationToken {
+			return nil, CompleteTaskOutput{}, fmt.Errorf("stale claim rejected for task %q (owner=%q generation=%d)", taskID, claimedNow, generation)
 		}
-
-		// Gap 4 (wave-1, plan A1): reject empty completions server-side.
-		// A non-failed completion must carry a real summary, and when an
-		// artifact key applies (given or preset on the task) it must carry
-		// real content; with no artifact at all the summary must be at
-		// least 20 characters. A rejection leaves the task untouched
-		// (still in_progress under its lease) and records one
-		// empty-completion strike against the agent. Honest failures
-		// (failed=true) are exempt — a failure report is not a fake done.
+		if leaseExpires == "" || leaseExpires <= nowStr {
+			return nil, CompleteTaskOutput{}, fmt.Errorf("lease expired for task %q; claim cannot be completed", taskID)
+		}
+		if in.Failed && strings.TrimSpace(in.Summary) == "" {
+			return nil, CompleteTaskOutput{}, errors.New("failed completion requires a non-empty failure reason in summary")
+		}
 		if !in.Failed {
 			summaryTrim := strings.TrimSpace(in.Summary)
 			effKey := strings.TrimSpace(in.ArtifactKey)
-			if effKey == "" {
-				effKey = strings.TrimSpace(existingArtifactKey)
-			}
+			if effKey == "" { effKey = strings.TrimSpace(existingArtifactKey) }
 			rejectReason := ""
 			switch {
-			case summaryTrim == "":
-				rejectReason = "summary is empty"
-			case effKey != "" && strings.TrimSpace(in.FullContent) == "":
-				rejectReason = fmt.Sprintf("artifact_key %q applies but full_content is empty", effKey)
-			case effKey == "" && len([]rune(summaryTrim)) < 20:
-				rejectReason = "no artifact and summary shorter than 20 characters"
+			case summaryTrim == "": rejectReason = "summary is empty"
+			case effKey != "" && strings.TrimSpace(in.FullContent) == "": rejectReason = fmt.Sprintf("artifact_key %q applies but full_content is empty", effKey)
+			case effKey == "" && len([]rune(summaryTrim)) < 20: rejectReason = "no artifact and summary shorter than 20 characters"
 			}
 			if rejectReason != "" {
-				nowT := time.Now().UTC()
-				_, _ = store.db.ExecContext(ctx, `
-					INSERT INTO agents (agent_id, role, note, last_seen, empty_strikes) VALUES (?, '', '', ?, 1)
-					ON CONFLICT(agent_id) DO UPDATE SET
-						empty_strikes = agents.empty_strikes + 1,
-						last_seen = excluded.last_seen
-				`, agentID, formatUTC(nowT))
-				return nil, CompleteTaskOutput{}, fmt.Errorf("completion rejected (empty completion: %s) — task %s stays in_progress; resubmit with a real summary and/or artifact content", rejectReason, taskID)
+				_, _ = store.db.ExecContext(ctx, `INSERT INTO agents (agent_id, role, note, last_seen, empty_strikes) VALUES (?, '', '', ?, 1) ON CONFLICT(agent_id) DO UPDATE SET empty_strikes=agents.empty_strikes+1,last_seen=excluded.last_seen`, agentID, nowStr)
+				return nil, CompleteTaskOutput{}, fmt.Errorf("completion rejected (empty completion: %s); task %s remains in_progress", rejectReason, taskID)
 			}
 		}
-
 		status := "completed"
-		if in.Failed {
-			status = "failed"
-		}
-
+		if in.Failed { status = "failed" }
 		artKey := strings.TrimSpace(in.ArtifactKey)
-		if artKey == "" {
-			artKey = existingArtifactKey
-		}
-
-		nowStr := formatUTC(time.Now())
-
+		if artKey == "" { artKey = existingArtifactKey }
 		tx, err := store.db.BeginTx(ctx, nil)
-		if err != nil {
-			return nil, CompleteTaskOutput{}, err
-		}
+		if err != nil { return nil, CompleteTaskOutput{}, err }
 		defer func() { _ = tx.Rollback() }()
-
-		_, err = tx.ExecContext(ctx, `
-			UPDATE tasks
-			SET status = ?,
-			    claimed_by = ?,
-			    summary = ?,
-			    artifact_key = ?,
-			    lease_expires = '',
-			    updated_at = ?
-			WHERE id = ?
-		`, status, agentID, in.Summary, artKey, nowStr, taskID)
-		if err != nil {
-			return nil, CompleteTaskOutput{}, err
-		}
-
+		lastError := ""
+		if in.Failed { lastError = strings.TrimSpace(in.Summary) }
+		res, err := tx.ExecContext(ctx, `UPDATE tasks SET status=?, claimed_by=?, summary=?, artifact_key=?, lease_expires='', last_error=?, updated_at=? WHERE id=? AND status='in_progress' AND claimed_by=? AND claim_generation=? AND lease_expires > ?`, status, agentID, in.Summary, artKey, lastError, nowStr, taskID, agentID, generationToken, nowStr)
+		if err != nil { return nil, CompleteTaskOutput{}, err }
+		n, err := res.RowsAffected()
+		if err != nil { return nil, CompleteTaskOutput{}, err }
+		if n != 1 { return nil, CompleteTaskOutput{}, fmt.Errorf("claim became stale before completion for task %q", taskID) }
 		if artKey != "" && in.FullContent != "" {
-			_, err = tx.ExecContext(ctx, `
-				INSERT INTO artifacts (artifact_key, content, updated_at)
-				VALUES (?, ?, ?)
-				ON CONFLICT(artifact_key) DO UPDATE SET
-					content = excluded.content,
-					updated_at = excluded.updated_at
-			`, artKey, in.FullContent, nowStr)
-			if err != nil {
-				return nil, CompleteTaskOutput{}, err
-			}
+			artifactResult, err := tx.ExecContext(ctx, `INSERT INTO artifacts (artifact_key, task_id, owner_id, session_id, content, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(artifact_key) DO UPDATE SET task_id=excluded.task_id,owner_id=excluded.owner_id,session_id=excluded.session_id,content=excluded.content,updated_at=excluded.updated_at WHERE artifacts.task_id=excluded.task_id`, artKey, taskID, ownerID, sessionID, in.FullContent, nowStr)
+			if err != nil { return nil, CompleteTaskOutput{}, err }
+			if affected, err := artifactResult.RowsAffected(); err != nil { return nil, CompleteTaskOutput{}, err } else if affected != 1 { return nil, CompleteTaskOutput{}, fmt.Errorf("artifact key %q is already owned by another task", artKey) }
 		}
-
-		if err := tx.Commit(); err != nil {
-			return nil, CompleteTaskOutput{}, err
-		}
-
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,owner_id,client_id,session_id,claim_generation,reason_code,occurred_at,details) VALUES(?,?,?,?,?,?,?,?,?,?)`, taskID, status, agentID, ownerID, clientID, sessionID, generationToken, map[bool]string{true: "worker_reported_failure", false: "task_completed"}[in.Failed], nowStr, "task terminal transition"); err != nil { return nil, CompleteTaskOutput{}, err }
+		if _, err := tx.ExecContext(ctx, `INSERT INTO completion_receipts(idempotency_key,task_id,claim_generation,actor_id,status,artifact_key,created_at) VALUES(?,?,?,?,?,?,?)`, idempotencyKey, taskID, generationToken, agentID, status, artKey, nowStr); err != nil { return nil, CompleteTaskOutput{}, err }
+		if err := tx.Commit(); err != nil { return nil, CompleteTaskOutput{}, err }
 		// Completing a task is also proof of life.
 		_ = store.touchPresenceLocked(ctx, agentID, "", "", time.Now().UTC())
 
@@ -726,8 +901,13 @@ func buildServer(store *BusStore) *mcp.Server {
 		Description: "按 artifact_key 读取上游 Agent 写入的完整共享产物内容",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in GetArtifactInput) (*mcp.CallToolResult, GetArtifactOutput, error) {
 		key := strings.TrimSpace(in.ArtifactKey)
+		ownerID := strings.TrimSpace(in.OwnerID)
+		sessionID := strings.TrimSpace(in.SessionID)
 		if key == "" {
 			return nil, GetArtifactOutput{}, errors.New("artifact_key is required")
+		}
+		if ownerID == "" && sessionID == "" {
+			return nil, GetArtifactOutput{}, errors.New("owner_id or session_id is required to authorize artifact access")
 		}
 
 		store.mu.Lock()
@@ -735,8 +915,10 @@ func buildServer(store *BusStore) *mcp.Server {
 
 		var content, updatedAt string
 		err := store.db.QueryRowContext(ctx, `
-			SELECT content, updated_at FROM artifacts WHERE artifact_key = ?
-		`, key).Scan(&content, &updatedAt)
+			SELECT content, updated_at FROM artifacts
+			WHERE artifact_key = ?
+			  AND ((? = '*') OR (? != '' AND owner_id = ?) OR (? != '' AND session_id = ?))
+		`, key, ownerID, ownerID, ownerID, sessionID, sessionID).Scan(&content, &updatedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, GetArtifactOutput{
 				Found:       false,
@@ -787,7 +969,7 @@ func buildServer(store *BusStore) *mcp.Server {
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in BusStateInput) (*mcp.CallToolResult, BusStateSnapshot, error) {
 		store.mu.Lock()
 		defer store.mu.Unlock()
-		snap, err := store.snapshotLocked(ctx)
+		snap, err := store.snapshotForIdentityLocked(ctx, in.OwnerID, in.ClientID)
 		if err != nil {
 			return nil, BusStateSnapshot{}, err
 		}
@@ -858,6 +1040,9 @@ func main() {
 
 	if *leaseSec <= 0 {
 		log.Fatalf("lease-sec must be positive, got %d", *leaseSec)
+	}
+	if *httpAddr != "" && strings.TrimSpace(*authToken) == "" {
+		log.Fatal("MCP_BUS_TOKEN (or --token) is required when HTTP transport is enabled; refusing to start without authentication")
 	}
 
 	store, err := NewBusStore(*dbPath, time.Duration(*leaseSec)*time.Second)
