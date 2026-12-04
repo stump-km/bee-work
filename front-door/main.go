@@ -2029,7 +2029,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			in.OwnerID = ownerID
 			in.ClientID = clientIDForClient(c)
 			in.CreatedBy = c.Name
-			out, err := forward[PostTaskInput, PostTaskOutput](ctx, b, "post_task", in)
+			out, err := forwardAs[PostTaskInput, PostTaskOutput](ctx, b, c, "post_task", in)
 			return nil, out, err
 		})
 	}
@@ -2042,7 +2042,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			if role == "" || strings.EqualFold(role, "commander") { return nil, ClaimTaskOutput{}, errors.New("client is not bound to a Worker role") }
 			in.Role = role
 			in.AgentID = agentIDForClient(c)
-			out, err := forward[ClaimTaskInput, ClaimTaskOutput](ctx, b, "claim_next_task", in)
+			out, err := forwardAs[ClaimTaskInput, ClaimTaskOutput](ctx, b, c, "claim_next_task", in)
 			return nil, out, err
 		})
 	}
@@ -2052,7 +2052,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Description: "为长时间运行的 in_progress 任务续期租约，防止超时被其他 Agent 回收",
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in HeartbeatTaskInput) (*mcp.CallToolResult, HeartbeatTaskOutput, error) {
 			in.AgentID = agentIDForClient(c)
-			out, err := forward[HeartbeatTaskInput, HeartbeatTaskOutput](ctx, b, "heartbeat_task", in)
+			out, err := forwardAs[HeartbeatTaskInput, HeartbeatTaskOutput](ctx, b, c, "heartbeat_task", in)
 			return nil, out, err
 		})
 	}
@@ -2062,7 +2062,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Description: "提交任务短摘要；如有长正文/大产物，请传入 full_content 与 artifact_key 供下游按需读取",
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in CompleteTaskInput) (*mcp.CallToolResult, CompleteTaskOutput, error) {
 			in.AgentID = agentIDForClient(c)
-			out, err := forward[CompleteTaskInput, CompleteTaskOutput](ctx, b, "complete_task", in)
+			out, err := forwardAs[CompleteTaskInput, CompleteTaskOutput](ctx, b, c, "complete_task", in)
 			return nil, out, err
 		})
 	}
@@ -2077,7 +2077,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			ownerID := ownerIDForClient(c)
 			if ownerID == "" { return nil, CancelTaskOutput{}, errors.New("this client has no bound Owner ID") }
 			in.OwnerID = ownerID
-			out, err := forward[CancelTaskInput, CancelTaskOutput](ctx, b, "cancel_task", in)
+			out, err := forwardAs[CancelTaskInput, CancelTaskOutput](ctx, b, c, "cancel_task", in)
 			return nil, out, err
 		})
 	}
@@ -2097,7 +2097,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 				in.OwnerID = ownerID
 				in.SessionID = ""
 			}
-			out, err := forward[GetArtifactInput, GetArtifactOutput](ctx, b, "get_artifact", in)
+			out, err := forwardAs[GetArtifactInput, GetArtifactOutput](ctx, b, c, "get_artifact", in)
 			return nil, out, err
 		})
 	}
@@ -2110,7 +2110,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			in.OwnerID = ownerIDForClient(c)
 			if in.OwnerID == "*" { in.OwnerID = "" }
 			in.ClientID = clientIDForClient(c)
-			out, err := forward[PingPresenceInput, PingPresenceOutput](ctx, b, "ping_presence", in)
+			out, err := forwardAs[PingPresenceInput, PingPresenceOutput](ctx, b, c, "ping_presence", in)
 			return nil, out, err
 		})
 	}
@@ -2122,7 +2122,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in struct{}) (*mcp.CallToolResult, ChatStateOutput, error) {
 			ownerID := ownerIDForClient(c)
 			if ownerID == "" { return nil, ChatStateOutput{}, errors.New("chat-gateway has no bound Owner ID") }
-			text, err := b.CallTool(ctx, "bus_state", map[string]any{"owner_id": ownerID})
+			text, err := b.CallToolAs(ctx, c, "bus_state", map[string]any{"owner_id": ownerID})
 			if err != nil { return nil, ChatStateOutput{}, err }
 			var snapshot struct { Tasks []Task `json:"tasks"` }
 			if err := json.Unmarshal([]byte(text), &snapshot); err != nil {
@@ -2139,7 +2139,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in BusStateInput) (*mcp.CallToolResult, BusStateOutput, error) {
 			ownerID := ownerIDForClient(c)
 			if ownerID == "" { return nil, BusStateOutput{}, errors.New("this client has no bound Owner ID") }
-			text, err := b.CallTool(ctx, "bus_state", map[string]any{"owner_id": ownerID})
+			text, err := b.CallToolAs(ctx, c, "bus_state", map[string]any{"owner_id": ownerID})
 			if err != nil {
 				return nil, BusStateOutput{}, err
 			}
@@ -2194,7 +2194,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Description: "当前任务队列与可用共享产物键列表（完整产物请调 get_artifact）",
 			MIMEType:    "application/json",
 		}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-			text, err := b.ReadState(ctx)
+			text, err := b.ReadStateAs(ctx,c)
 			if err != nil {
 				return nil, err
 			}
