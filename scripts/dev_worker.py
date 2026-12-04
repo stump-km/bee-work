@@ -81,6 +81,8 @@ def main():
                 "agent_id": AGENT_ID,
                 "claim_generation": generation,
                 "summary": answer,
+                "full_content": answer,
+                "artifact_key": task.get("artifact_key", ""),
             })
             print("completed", result, flush=True)
         except Exception as error:
