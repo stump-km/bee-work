@@ -1891,20 +1891,44 @@ func (g *Gate) resolveClient(token string) (Client, bool) {
 	return Client{}, false
 }
 
+func mcpAuditEventType(method string) string {
+	switch method {
+	case "tools/call": return "tool_call"
+	case "resources/read": return "resource_read"
+	default: return "mcp_request"
+	}
+}
+
+func gateAuditEvent(client *Client, meta rpcAuditMetadata, path string, status int) AuditEvent {
+	event := AuditEvent{
+		EventType: mcpAuditEventType(meta.Method), Method: meta.Method, Tool: meta.Tool,
+		RequestID: meta.RequestID, SessionID: meta.SessionID, TaskID: meta.TaskID,
+		ArtifactKey: meta.ArtifactKey, Path: path, Status: status,
+	}
+	if client != nil {
+		event.ActorClientID = clientIDForClient(*client)
+		event.ActorAgentID = strings.TrimSpace(client.AgentID)
+		event.OwnerID = ownerIDForClient(*client)
+	}
+	return event
+}
+
 func (g *Gate) authAudit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		method, tool := rpcMeta(r)
+		meta := rpcAuditMeta(r)
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		client, ok := g.resolveClient(requestToken(r))
 		if !ok {
 			sw.Header().Set("WWW-Authenticate", g.wwwAuthenticate())
 			http.Error(sw, "unauthorized", http.StatusUnauthorized)
-			g.audit.Log("-", method, tool, "/mcp", sw.status)
+			event := gateAuditEvent(nil, meta, "/mcp", sw.status)
+			event.Decision, event.ReasonCode = "deny", "authentication_failed"
+			g.audit.LogEvent(event)
 			return
 		}
 		ctx := context.WithValue(r.Context(), clientCtxKey{}, client)
 		next.ServeHTTP(sw, r.WithContext(ctx))
-		g.audit.Log(client.Name, method, tool, "/mcp", sw.status)
+		g.audit.LogEvent(gateAuditEvent(&client, meta, "/mcp", sw.status))
 	})
 }
 
@@ -1917,13 +1941,15 @@ func (g *Gate) authAudit(next http.Handler) http.Handler {
 func (g *Gate) pathAuthAudit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		const auditPath = "/k/REDACTED/mcp"
-		method, tool := rpcMeta(r)
+		meta := rpcAuditMeta(r)
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		rest := strings.TrimPrefix(r.URL.Path, "/k/")
 		parts := strings.Split(rest, "/")
 		if len(parts) != 2 || parts[0] == "" || parts[1] != "mcp" {
 			http.NotFound(sw, r)
-			g.audit.Log("-", method, tool, auditPath, sw.status)
+			event := gateAuditEvent(nil, meta, auditPath, sw.status)
+			event.Decision, event.ReasonCode = "deny", "invalid_path_secret"
+			g.audit.LogEvent(event)
 			return
 		}
 		client, ok := g.registry.LookupPathSecret(parts[0])
@@ -1934,7 +1960,7 @@ func (g *Gate) pathAuthAudit(next http.Handler) http.Handler {
 		}
 		ctx := context.WithValue(r.Context(), clientCtxKey{}, client)
 		next.ServeHTTP(sw, r.WithContext(ctx))
-		g.audit.Log(client.Name, method, tool, auditPath, sw.status)
+		g.audit.LogEvent(gateAuditEvent(&client, meta, auditPath, sw.status))
 	})
 }
 
