@@ -42,3 +42,8 @@ The local stack provisions three independent tokens under `.dev-data/`: `local-o
 ## Current scope
 
 This document establishes the local build/test baseline and the internal credential boundary. Runtime startup configuration and isolated integration fixtures are verified by the local-stack smoke test.
+
+
+## Team Orchestrator M2 owner tools
+
+The local owner client is provisioned with `team_command` and `team_status`. Worker clients remain default-deny for these tools. To make a Worker eligible for an Owner's Team audience, its Front Door registry entry must bind the intended `OwnerID`, stable `AgentID`, role, and minimum tool allowlist. The Worker must call `ping_presence` while idle; presence is scoped to that Owner and does not grant the Worker any additional authority. A role or broadcast command selects available/recently-active participants by default; `include_offline=true` explicitly includes registered but stale participants. Direct assignment may address a registered offline participant, whose delivery remains queued until claimed.
