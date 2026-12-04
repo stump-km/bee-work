@@ -1433,17 +1433,41 @@ func buildServer(store *BusStore) *mcp.Server {
 		if err := validateTeamActor(ctx, in.OwnerID, in.ClientID, in.SessionID); err != nil {
 			return nil, TeamCommandOutput{}, err
 		}
+		in.IdempotencyKey = strings.TrimSpace(in.IdempotencyKey)
+		in.SuccessPolicy = strings.ToLower(strings.TrimSpace(in.SuccessPolicy))
+		if in.IdempotencyKey == "" || len(in.IdempotencyKey) > 128 { return nil, TeamCommandOutput{}, errors.New("idempotency_key is required and must be at most 128 characters") }
+		if in.WakeTimeoutSeconds <= 0 || in.ClaimTimeoutSeconds <= 0 || in.RunTimeoutSeconds <= 0 ||
+			in.WakeTimeoutSeconds > 604800 || in.ClaimTimeoutSeconds > 604800 || in.RunTimeoutSeconds > 604800 {
+			return nil, TeamCommandOutput{}, errors.New("wake_timeout_seconds, claim_timeout_seconds, and run_timeout_seconds must be positive and no more than 604800")
+		}
+		if in.SuccessPolicy != "all" && in.SuccessPolicy != "quorum" && in.SuccessPolicy != "best_effort" {
+			return nil, TeamCommandOutput{}, errors.New("success_policy must be all, quorum, or best_effort")
+		}
+		if in.RequireSynthesis { return nil, TeamCommandOutput{}, errors.New("required synthesis is deferred to Team M4") }
+		if in.DeadlineAt != "" {
+			deadline, parseErr := time.Parse(time.RFC3339Nano,in.DeadlineAt)
+			if parseErr != nil || !deadline.After(store.currentTime()) { return nil, TeamCommandOutput{}, errors.New("deadline_at must be a future RFC3339 timestamp") }
+		}
+		requestHash, err := teamCommandFingerprint(in)
+		if err != nil { return nil, TeamCommandOutput{}, err }
+		if existing, found, lookupErr := store.lookupTeamRequestByIdempotency(ctx,in.OwnerID,in.ClientID,in.SessionID,in.IdempotencyKey,requestHash); lookupErr != nil {
+			return nil,TeamCommandOutput{},lookupErr
+		} else if found { return nil,existing,nil }
 		roster, err := store.ownerRoster(ctx, in.OwnerID)
 		if err != nil { return nil, TeamCommandOutput{}, err }
 		recipients, err := selectTeamRecipients(in.DispatchMode, in.RecipientAgentIDs, in.TargetRoles, in.IncludeOffline, roster)
 		if err != nil { return nil, TeamCommandOutput{}, err }
+		policy, _ := json.Marshal(TeamResponsePolicy{WakeTimeoutSeconds:in.WakeTimeoutSeconds,ClaimTimeoutSeconds:in.ClaimTimeoutSeconds,RunTimeoutSeconds:in.RunTimeoutSeconds,DeadlineAt:in.DeadlineAt,SuccessPolicy:in.SuccessPolicy,Quorum:in.Quorum,RequireSynthesis:in.RequireSynthesis})
 		parent, deliveries, err := store.createTeamRequest(ctx, CreateTeamRequestInput{
 			OwnerID: in.OwnerID, ClientID: in.ClientID, SessionID: in.SessionID,
 			Instruction: in.Instruction, DispatchMode: in.DispatchMode, Recipients: recipients,
-			CoordinatorID: in.CoordinatorID, ResponsePolicy: in.ResponsePolicy, CreatedBy: in.ClientID,
+			CoordinatorID: in.CoordinatorID, ResponsePolicy: string(policy), CreatedBy: in.ClientID,
+			IdempotencyKey:in.IdempotencyKey,RequestHash:requestHash,WakeTimeoutSeconds:in.WakeTimeoutSeconds,
+			ClaimTimeoutSeconds:in.ClaimTimeoutSeconds,RunTimeoutSeconds:in.RunTimeoutSeconds,DeadlineAt:in.DeadlineAt,
+			SuccessPolicy:in.SuccessPolicy,Quorum:in.Quorum,RequireSynthesis:in.RequireSynthesis,
 		})
 		if err != nil { return nil, TeamCommandOutput{}, err }
-		return nil, TeamCommandOutput{Request: parent, Deliveries: deliveries}, nil
+		return nil, TeamCommandOutput{Request: parent, Deliveries: deliveries, NextStep:"Call team_status with this request_id to inspect participant progress."}, nil
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
