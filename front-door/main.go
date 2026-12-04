@@ -177,6 +177,8 @@ type Task struct {
 
 type PostTaskInput struct {
 	SessionID   string `json:"session_id,omitempty" jsonschema:"可选：关联的业务/对话会话 ID"`
+	OwnerID     string `json:"owner_id,omitempty" jsonschema:"由 Front Door 注入的可信 Owner 标识"`
+	ClientID    string `json:"client_id,omitempty" jsonschema:"由 Front Door 注入的可信 Client 标识"`
 	Title       string `json:"title" jsonschema:"任务标题"`
 	TargetRole  string `json:"target_role" jsonschema:"负责该任务的角色，例如 researcher、coder、reviewer"`
 	Payload     string `json:"payload" jsonschema:"任务详细指令或上下文"`
@@ -230,6 +232,8 @@ type CompleteTaskOutput struct {
 
 type GetArtifactInput struct {
 	ArtifactKey string `json:"artifact_key" jsonschema:"要读取的共享产物键名"`
+	OwnerID     string `json:"owner_id,omitempty" jsonschema:"由 Front Door 注入的可信 Owner 标识"`
+	SessionID   string `json:"session_id,omitempty" jsonschema:"会话标识，仅内部 Gateway 使用"`
 }
 
 type GetArtifactOutput struct {
@@ -287,6 +291,8 @@ type BusStateOutput struct {
 
 type Client struct {
 	Name             string   `json:"name"`
+	OwnerID          string   `json:"owner_id,omitempty"`
+	AgentID          string   `json:"agent_id,omitempty"`
 	TokenHash        string   `json:"token_hash"`
 	PathSecretHash   string   `json:"path_secret_hash,omitempty"`
 	Role             string   `json:"role"`
