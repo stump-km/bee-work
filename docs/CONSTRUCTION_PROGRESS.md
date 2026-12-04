@@ -36,13 +36,17 @@ This file tracks implementation against the bee-work construction handbook. A ph
 
 ## P2 — Identity, authorization, and resource isolation
 
-**Status: partial; not accepted as complete.**
+**Status: core tenant-isolation path implemented; final authorization review and broader tests remain.**
 
-- Chat Gateway jobs now store their owning session ID. A different authenticated session receives the same 404 response as a missing job.
-- Added a regression test for owner, foreign-session, and anonymous job access.
+- Chat Gateway jobs are bound to their owning web session; a different authenticated session receives the same 404 response as a missing job.
+- Chat Gateway artifact reads carry the active session ID, and Bus rejects reads without a matching Owner or Session.
+- Tasks and artifacts persist separate Owner ID, Client ID, and Session ID fields. Front Door registry entries now support separate Client ID, Owner ID, and Agent ID bindings; Front Door overwrites caller-supplied identity fields before forwarding task creation, claim, heartbeat, completion, state, and artifact operations.
+- Bus state tool results are scoped to an Owner or internal Client. Tenant-scoped views do not expose the global Agent presence roster. The global state resource is exposed through Front Door only to admin-role clients.
+- Task audit events carry Owner, Client, Session, generation, and reason-code fields. SQLite triggers prevent application-level UPDATE and DELETE of event rows.
 - Chat Gateway cookies remain Secure by default. COOKIE_SECURE=false is an explicit local-HTTP-only override.
+- Regression tests cover cross-owner and cross-session artifact reads, owner/client state filtering, audit metadata, append-only enforcement, chat job session isolation, and identity binding helpers.
 
-**Remaining P2 work:** distinct Client/Agent/Owner identities; trusted identity propagation from Front Door; Bus-side task and artifact authorization; owner/session-bound artifact reads; filtered bus_state and resource views; append-only security audit fields and the full security test matrix.
+**Remaining P2 work:** test the full authenticated Front Door path end-to-end (including token revocation and role/allowlist combinations), add per-owner presence/roster semantics, test artifact-key collision and authorization rollback paths, and complete the security audit review.
 
 ## P3–P6 — Team Orchestrator and operations
 
