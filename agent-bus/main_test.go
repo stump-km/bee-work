@@ -163,6 +163,32 @@ func TestConcurrentWorkersOnlyOneClaimsTask(t *testing.T) {
     if claims != 1 { t.Fatalf("successful claims = %d, want exactly 1", claims) }
 }
 
+func TestLegacyWorkerCanHeartbeatAndCompleteFirstAttempt(t *testing.T) {
+    store := newTestStore(t, time.Minute)
+    owner := testBusClient(t, store)
+    worker := testBusClient(t, store)
+    posted, err := callBusTool[PostTaskOutput](t, owner, "post_task", map[string]any{
+        "title": "legacy compatibility", "target_role": "legacy", "payload": "first-attempt compatibility",
+    })
+    if err != nil { t.Fatal(err) }
+    claimed, err := callBusTool[ClaimTaskOutput](t, worker, "claim_next_task", map[string]any{
+        "role": "legacy", "agent_id": "legacy-worker",
+    })
+    if err != nil { t.Fatal(err) }
+    if !claimed.Found { t.Fatal("legacy worker did not claim task") }
+
+    if _, err := callBusTool[HeartbeatTaskOutput](t, worker, "heartbeat_task", map[string]any{
+        "task_id": posted.ID, "agent_id": "legacy-worker",
+    }); err != nil { t.Fatalf("legacy first-attempt heartbeat rejected: %v", err) }
+
+    result, err := callBusTool[CompleteTaskOutput](t, worker, "complete_task", map[string]any{
+        "task_id": posted.ID, "agent_id": "legacy-worker",
+        "summary": "legacy worker completed first attempt without a fencing token",
+    })
+    if err != nil { t.Fatalf("legacy first-attempt completion rejected: %v", err) }
+    if result.Status != "completed" { t.Fatalf("status = %q, want completed", result.Status) }
+}
+
 func TestLegacyDatabaseReceivesFencingMigration(t *testing.T) {
     path := filepath.Join(t.TempDir(), "legacy.db")
     db, err := sql.Open("sqlite", path)
