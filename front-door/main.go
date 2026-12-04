@@ -1915,18 +1915,18 @@ func (g *Gate) resolveClient(token string) (Client, bool) {
 
 func (g *Gate) authAudit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		method, tool := rpcMeta(r)
+		meta := rpcMeta(r)
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		client, ok := g.resolveClient(requestToken(r))
 		if !ok {
 			sw.Header().Set("WWW-Authenticate", g.wwwAuthenticate())
 			http.Error(sw, "unauthorized", http.StatusUnauthorized)
-			g.audit.Log("-", method, tool, "/mcp", sw.status)
+			g.audit.Record(auditEventForRequest(Client{}, meta, r, "/mcp", sw.status, "deny", "INVALID_CREDENTIAL"))
 			return
 		}
 		ctx := context.WithValue(r.Context(), clientCtxKey{}, client)
 		next.ServeHTTP(sw, r.WithContext(ctx))
-		g.audit.Log(client.Name, method, tool, "/mcp", sw.status)
+		g.audit.Record(auditEventForRequest(client, meta, r, "/mcp", sw.status, "allow", ""))
 	})
 }
 
@@ -1939,13 +1939,13 @@ func (g *Gate) authAudit(next http.Handler) http.Handler {
 func (g *Gate) pathAuthAudit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		const auditPath = "/k/REDACTED/mcp"
-		method, tool := rpcMeta(r)
+		meta := rpcMeta(r)
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		rest := strings.TrimPrefix(r.URL.Path, "/k/")
 		parts := strings.Split(rest, "/")
 		if len(parts) != 2 || parts[0] == "" || parts[1] != "mcp" {
 			http.NotFound(sw, r)
-			g.audit.Log("-", method, tool, auditPath, sw.status)
+			g.audit.Record(auditEventForRequest(Client{}, meta, r, auditPath, sw.status, "deny", "INVALID_PATH_SECRET"))
 			return
 		}
 		client, ok := g.registry.LookupPathSecret(parts[0])
@@ -1956,7 +1956,7 @@ func (g *Gate) pathAuthAudit(next http.Handler) http.Handler {
 		}
 		ctx := context.WithValue(r.Context(), clientCtxKey{}, client)
 		next.ServeHTTP(sw, r.WithContext(ctx))
-		g.audit.Log(client.Name, method, tool, auditPath, sw.status)
+		g.audit.Record(auditEventForRequest(client, meta, r, auditPath, sw.status, "allow", ""))
 	})
 }
 
