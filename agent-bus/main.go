@@ -37,8 +37,12 @@ type Task struct {
 	ClaimedBy    string `json:"claimed_by,omitempty"`
 	Status       string `json:"status"` // pending | in_progress | completed | failed | cancelled
 	Summary      string `json:"summary,omitempty"`
-	ArtifactKey  string `json:"artifact_key,omitempty"`
-	LeaseExpires    string `json:"lease_expires,omitempty"`
+	ArtifactKey      string `json:"artifact_key,omitempty"`
+	RoutingKind      string `json:"routing_kind"`
+	RecipientAgentID string `json:"recipient_agent_id,omitempty"`
+	ParentRequestID  string `json:"parent_request_id,omitempty"`
+	DeliveryID       string `json:"delivery_id,omitempty"`
+	LeaseExpires     string `json:"lease_expires,omitempty"`
 	ClaimGeneration int64  `json:"claim_generation"`
 	AttemptCount    int64  `json:"attempt_count"`
 	LastError       string `json:"last_error,omitempty"`
@@ -76,6 +80,10 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		status TEXT NOT NULL,
 		summary TEXT NOT NULL DEFAULT '',
 		artifact_key TEXT NOT NULL DEFAULT '',
+		routing_kind TEXT NOT NULL DEFAULT 'role_queue',
+		recipient_agent_id TEXT NOT NULL DEFAULT '',
+		parent_request_id TEXT NOT NULL DEFAULT '',
+		delivery_id TEXT NOT NULL DEFAULT '',
 		lease_expires TEXT NOT NULL DEFAULT '',
 		claim_generation INTEGER NOT NULL DEFAULT 0,
 		attempt_count INTEGER NOT NULL DEFAULT 0,
@@ -145,7 +153,41 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 	CREATE INDEX IF NOT EXISTS idx_owner_agent_presence_owner ON owner_agent_presence(owner_id, agent_id);
 	CREATE INDEX IF NOT EXISTS idx_owner_agent_presence_client ON owner_agent_presence(client_id, agent_id);
 
+	CREATE TABLE IF NOT EXISTS team_requests (
+		seq INTEGER PRIMARY KEY AUTOINCREMENT,
+		id TEXT NOT NULL UNIQUE,
+		owner_id TEXT NOT NULL,
+		client_id TEXT NOT NULL DEFAULT '',
+		session_id TEXT NOT NULL DEFAULT '',
+		instruction TEXT NOT NULL,
+		dispatch_mode TEXT NOT NULL,
+		audience_snapshot TEXT NOT NULL,
+		coordinator_id TEXT NOT NULL DEFAULT '',
+		response_policy TEXT NOT NULL DEFAULT '{}',
+		status TEXT NOT NULL,
+		created_by TEXT NOT NULL,
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_team_requests_owner ON team_requests(owner_id, seq);
+
+	CREATE TABLE IF NOT EXISTS team_deliveries (
+		seq INTEGER PRIMARY KEY AUTOINCREMENT,
+		id TEXT NOT NULL UNIQUE,
+		parent_request_id TEXT NOT NULL,
+		participant_id TEXT NOT NULL,
+		role_snapshot TEXT NOT NULL,
+		child_task_id TEXT NOT NULL UNIQUE,
+		state TEXT NOT NULL,
+		result_ref TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL,
+		UNIQUE(parent_request_id, participant_id)
+	);
+	CREATE INDEX IF NOT EXISTS idx_team_deliveries_parent ON team_deliveries(parent_request_id, seq);
+
 	CREATE INDEX IF NOT EXISTS idx_tasks_claim ON tasks(status, target_role, seq);
+
 	`
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
@@ -191,6 +233,10 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		"claim_generation": `ALTER TABLE tasks ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0`,
 		"attempt_count": `ALTER TABLE tasks ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0`,
 		"last_error": `ALTER TABLE tasks ADD COLUMN last_error TEXT NOT NULL DEFAULT ''`,
+		"routing_kind": `ALTER TABLE tasks ADD COLUMN routing_kind TEXT NOT NULL DEFAULT 'role_queue'`,
+		"recipient_agent_id": `ALTER TABLE tasks ADD COLUMN recipient_agent_id TEXT NOT NULL DEFAULT ''`,
+		"parent_request_id": `ALTER TABLE tasks ADD COLUMN parent_request_id TEXT NOT NULL DEFAULT ''`,
+		"delivery_id": `ALTER TABLE tasks ADD COLUMN delivery_id TEXT NOT NULL DEFAULT ''`,
 		"owner_id": `ALTER TABLE tasks ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''`,
 		"client_id": `ALTER TABLE tasks ADD COLUMN client_id TEXT NOT NULL DEFAULT ''`,
 	} {
@@ -243,7 +289,9 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 	}
 
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_task_events_owner ON task_events(owner_id, event_id)`); err != nil { _ = db.Close(); return nil, err }
-	if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?), (2, ?), (3, ?)`, formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC())); err != nil {
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_recipient_claim ON tasks(status, routing_kind, recipient_agent_id, target_role, seq)`); err != nil { _ = db.Close(); return nil, err }
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_parent_delivery ON tasks(parent_request_id, delivery_id)`); err != nil { _ = db.Close(); return nil, err }
+	if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?), (2, ?), (3, ?), (4, ?)`, formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC())); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("record schema migration: %w", err)
 	}
@@ -615,8 +663,12 @@ type SlimTask struct {
 	ClaimedBy    string `json:"claimed_by,omitempty"`
 	Status       string `json:"status"`
 	Summary      string `json:"summary,omitempty"`
-	ArtifactKey  string `json:"artifact_key,omitempty"`
-	LeaseExpires string `json:"lease_expires,omitempty"`
+	ArtifactKey      string `json:"artifact_key,omitempty"`
+	RoutingKind      string `json:"routing_kind"`
+	RecipientAgentID string `json:"recipient_agent_id,omitempty"`
+	ParentRequestID  string `json:"parent_request_id,omitempty"`
+	DeliveryID       string `json:"delivery_id,omitempty"`
+	LeaseExpires     string `json:"lease_expires,omitempty"`
 	UpdatedAt    string `json:"updated_at"`
 }
 
@@ -644,7 +696,7 @@ func truncateRunes(s string, n int) string {
 // snapshotLocked builds the slim state snapshot. Callers must hold s.mu.
 func (s *BusStore) snapshotLocked(ctx context.Context) (BusStateSnapshot, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, session_id, owner_id, client_id, title, target_role, created_by, claimed_by, status, summary, artifact_key, lease_expires, claim_generation, updated_at
+		SELECT id, session_id, owner_id, client_id, title, target_role, created_by, claimed_by, status, summary, artifact_key, routing_kind, recipient_agent_id, parent_request_id, delivery_id, lease_expires, claim_generation, updated_at
 		FROM tasks
 		ORDER BY seq ASC
 	`)
@@ -657,7 +709,8 @@ func (s *BusStore) snapshotLocked(ctx context.Context) (BusStateSnapshot, error)
 		if err := rows.Scan(
 			&t.ID, &t.SessionID, &t.OwnerID, &t.ClientID, &t.Title, &t.TargetRole,
 			&t.CreatedBy, &t.ClaimedBy, &t.Status, &t.Summary,
-			&t.ArtifactKey, &t.LeaseExpires, &t.ClaimGeneration, &t.UpdatedAt,
+			&t.ArtifactKey, &t.RoutingKind, &t.RecipientAgentID, &t.ParentRequestID, &t.DeliveryID,
+			&t.LeaseExpires, &t.ClaimGeneration, &t.UpdatedAt,
 		); err != nil {
 			_ = rows.Close()
 			return BusStateSnapshot{}, err
@@ -832,15 +885,19 @@ func buildServer(store *BusStore) *mcp.Server {
 
 		var t Task
 		err := store.db.QueryRowContext(ctx, `
-			SELECT id, session_id, owner_id, client_id, title, target_role, payload, created_by, claimed_by, status, summary, artifact_key, lease_expires, claim_generation, attempt_count, last_error, updated_at
+			SELECT id, session_id, owner_id, client_id, title, target_role, payload, created_by, claimed_by, status, summary, artifact_key, routing_kind, recipient_agent_id, parent_request_id, delivery_id, lease_expires, claim_generation, attempt_count, last_error, updated_at
 			FROM tasks
-			WHERE status = 'pending' AND target_role = ?
+			WHERE status = 'pending' AND (
+				(routing_kind = 'role_queue' AND target_role = ?) OR
+				(routing_kind = 'participant' AND recipient_agent_id = ? AND target_role = ?)
+			)
 			ORDER BY seq ASC
 			LIMIT 1
-		`, role).Scan(
+		`, role, agentID, role).Scan(
 			&t.ID, &t.SessionID, &t.OwnerID, &t.ClientID, &t.Title, &t.TargetRole, &t.Payload,
 			&t.CreatedBy, &t.ClaimedBy, &t.Status, &t.Summary,
-			&t.ArtifactKey, &t.LeaseExpires, &t.ClaimGeneration, &t.AttemptCount, &t.LastError, &t.UpdatedAt,
+			&t.ArtifactKey, &t.RoutingKind, &t.RecipientAgentID, &t.ParentRequestID, &t.DeliveryID,
+			&t.LeaseExpires, &t.ClaimGeneration, &t.AttemptCount, &t.LastError, &t.UpdatedAt,
 		)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ClaimTaskOutput{
@@ -869,8 +926,11 @@ func buildServer(store *BusStore) *mcp.Server {
 			    attempt_count = attempt_count + 1,
 			    last_error = '',
 			    updated_at = ?
-			WHERE id = ? AND status = 'pending'
-		`, agentID, leaseExp, nowStr, t.ID)
+			WHERE id = ? AND status = 'pending' AND (
+				(routing_kind = 'role_queue' AND target_role = ?) OR
+				(routing_kind = 'participant' AND recipient_agent_id = ? AND target_role = ?)
+			)
+		`, agentID, leaseExp, nowStr, t.ID, role, agentID, role)
 		if err != nil {
 			return nil, ClaimTaskOutput{}, err
 		}
