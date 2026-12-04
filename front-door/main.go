@@ -320,6 +320,10 @@ type BusStateOutput struct {
 	Agents       []AgentPresence `json:"agents"`
 }
 
+type ChatStateOutput struct {
+	Tasks []Task `json:"tasks"`
+}
+
 /* ================= Client registry ================= */
 
 type Client struct {
@@ -1985,10 +1989,17 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Name:        "get_artifact",
 			Description: "按 artifact_key 读取上游 Agent 写入的完整共享产物内容",
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in GetArtifactInput) (*mcp.CallToolResult, GetArtifactOutput, error) {
-			ownerID := ownerIDForClient(c)
-			if ownerID == "" { return nil, GetArtifactOutput{}, errors.New("this client has no bound Owner ID") }
-			in.OwnerID = ownerID
-			in.SessionID = ""
+			if strings.EqualFold(strings.TrimSpace(c.Role), "chat-gateway") {
+				in.OwnerID = ""
+				if strings.TrimSpace(in.SessionID) == "" {
+					return nil, GetArtifactOutput{}, errors.New("session_id is required for chat-gateway artifact reads")
+				}
+			} else {
+				ownerID := ownerIDForClient(c)
+				if ownerID == "" { return nil, GetArtifactOutput{}, errors.New("this client has no bound Owner ID") }
+				in.OwnerID = ownerID
+				in.SessionID = ""
+			}
 			out, err := forward[GetArtifactInput, GetArtifactOutput](ctx, b, "get_artifact", in)
 			return nil, out, err
 		})
@@ -2004,6 +2015,23 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			in.ClientID = clientIDForClient(c)
 			out, err := forward[PingPresenceInput, PingPresenceOutput](ctx, b, "ping_presence", in)
 			return nil, out, err
+		})
+	}
+	if c.allowsTool("chat_state") && strings.EqualFold(strings.TrimSpace(c.Role), "chat-gateway") {
+		mcp.AddTool(server, &mcp.Tool{
+			Name: "chat_state",
+			Description: "读取当前 Chat Gateway Owner 范围内的任务流，供内部会话轮询使用",
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		}, func(ctx context.Context, req *mcp.CallToolRequest, in struct{}) (*mcp.CallToolResult, ChatStateOutput, error) {
+			ownerID := ownerIDForClient(c)
+			if ownerID == "" { return nil, ChatStateOutput{}, errors.New("chat-gateway has no bound Owner ID") }
+			text, err := b.CallTool(ctx, "bus_state", map[string]any{"owner_id": ownerID})
+			if err != nil { return nil, ChatStateOutput{}, err }
+			var snapshot struct { Tasks []Task `json:"tasks"` }
+			if err := json.Unmarshal([]byte(text), &snapshot); err != nil {
+				return nil, ChatStateOutput{}, fmt.Errorf("parse chat state: %w", err)
+			}
+			return nil, ChatStateOutput{Tasks: snapshot.Tasks}, nil
 		})
 	}
 	if c.allowsTool("bus_state") {
