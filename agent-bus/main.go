@@ -164,9 +164,33 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		"claim_generation": `ALTER TABLE tasks ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0`,
 		"attempt_count": `ALTER TABLE tasks ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0`,
 		"last_error": `ALTER TABLE tasks ADD COLUMN last_error TEXT NOT NULL DEFAULT ''`,
+		"owner_id": `ALTER TABLE tasks ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''`,
+		"client_id": `ALTER TABLE tasks ADD COLUMN client_id TEXT NOT NULL DEFAULT ''`,
 	} {
 		if !taskColumns[name] {
 			if _, err := db.Exec(ddl); err != nil { _ = db.Close(); return nil, fmt.Errorf("migrate tasks.%s: %w", name, err) }
+		}
+	}
+
+	artifactColumns := map[string]bool{}
+	arows, err := db.Query(`PRAGMA table_info(artifacts)`)
+	if err != nil { _ = db.Close(); return nil, err }
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil { _ = rows.Close(); _ = db.Close(); return nil, err }
+		artifactColumns[name] = true
+	}
+	if err := rows.Err(); err != nil { _ = rows.Close(); _ = db.Close(); return nil, err }
+	_ = rows.Close()
+	for name, ddl := range map[string]string{
+		"task_id": `ALTER TABLE artifacts ADD COLUMN task_id TEXT NOT NULL DEFAULT ''`,
+		"owner_id": `ALTER TABLE artifacts ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''`,
+		"session_id": `ALTER TABLE artifacts ADD COLUMN session_id TEXT NOT NULL DEFAULT ''`,
+	} {
+		if !artifactColumns[name] {
+			if _, err := db.Exec(ddl); err != nil { _ = db.Close(); return nil, fmt.Errorf("migrate artifacts.%s: %w", name, err) }
 		}
 	}
 
