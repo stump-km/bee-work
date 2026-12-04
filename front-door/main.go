@@ -942,6 +942,39 @@ func (s *OAuthStore) ResolveAccess(token string) (string, bool) {
 	return "", false
 }
 
+// RevokeToken implements the OAuth token revocation primitive. A token is
+// revocable only by the OAuth client that owns its token record. Unknown or
+// foreign tokens are intentionally a no-op, as required to avoid token
+// existence disclosure. Revoking either member of a rotated access/refresh
+// pair invalidates the whole record.
+func (s *OAuthStore) RevokeToken(clientID, clientSecret, token string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	client := s.findClientLocked(clientID)
+	if client == nil || client.Status != "bound" || client.BoundClient == "" {
+		return errors.New("invalid_client")
+	}
+	if !s.checkClientSecretLocked(client, clientSecret) {
+		return errors.New("invalid_client")
+	}
+	if strings.TrimSpace(token) == "" {
+		return nil
+	}
+	h := hashToken(token)
+	for i := range s.data.Tokens {
+		rec := &s.data.Tokens[i]
+		if rec.AccessHash != h && rec.RefreshHash != h {
+			continue
+		}
+		if rec.OAuthClientID != clientID || rec.Revoked {
+			return nil
+		}
+		rec.Revoked = true
+		return s.saveLocked()
+	}
+	return nil
+}
+
 /* ---- OAuth HTTP handlers ---- */
 
 func (g *Gate) publicBase() string {
@@ -1300,6 +1333,44 @@ func (g *Gate) handleToken(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (g *Gate) handleRevoke(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		oauthError(w, http.StatusMethodNotAllowed, "invalid_request", "POST only")
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		oauthError(w, http.StatusBadRequest, "invalid_request", "bad form")
+		return
+	}
+	clientID := r.Form.Get("client_id")
+	clientSecret := r.Form.Get("client_secret")
+	if user, pass, ok := r.BasicAuth(); ok {
+		if clientID != "" && clientID != user {
+			oauthError(w, http.StatusBadRequest, "invalid_client", "conflicting client_id")
+			return
+		}
+		clientID, clientSecret = user, pass
+	}
+	if clientID == "" {
+		w.Header().Set("WWW-Authenticate", `Basic realm="oauth-token-revocation"`)
+		oauthError(w, http.StatusUnauthorized, "invalid_client", "client authentication required")
+		return
+	}
+	if strings.TrimSpace(r.Form.Get("token")) == "" {
+		oauthError(w, http.StatusBadRequest, "invalid_request", "token is required")
+		return
+	}
+	if err := g.oauth.RevokeToken(clientID, clientSecret, r.Form.Get("token")); err != nil {
+		status := http.StatusUnauthorized
+		if err.Error() != "invalid_client" {
+			status = http.StatusBadRequest
+		}
+		oauthError(w, status, err.Error(), "token revocation failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{})
+}
+
 // oauthAudit wraps the OAuth endpoints so registrations, authorization
 // requests and token exchanges appear in the audit log alongside /mcp
 // traffic. Only categorical details are logged (auth method, grant type,
@@ -1339,6 +1410,14 @@ func (g *Gate) oauthAudit(next http.HandlerFunc) http.HandlerFunc {
 				r.Body = io.NopCloser(bytes.NewReader(body))
 				if vals, err := url.ParseQuery(string(body)); err == nil {
 					detail = "token grant=" + vals.Get("grant_type")
+				}
+			}
+		case "/revoke":
+			if r.Method == http.MethodPost {
+				body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				if vals, err := url.ParseQuery(string(body)); err == nil {
+					detail = "revoke token_type_hint=" + vals.Get("token_type_hint")
 				}
 			}
 		}
@@ -2180,6 +2259,7 @@ func main() {
 	mux.HandleFunc("/register", gate.oauthAudit(gate.handleRegister))
 	mux.HandleFunc("/authorize", gate.oauthAudit(gate.handleAuthorize))
 	mux.HandleFunc("/token", gate.oauthAudit(gate.handleToken))
+	mux.HandleFunc("/revoke", gate.oauthAudit(gate.handleRevoke))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte("ok\n"))
