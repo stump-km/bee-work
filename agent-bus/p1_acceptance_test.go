@@ -138,3 +138,53 @@ func TestCompletionTransactionRollsBackTaskArtifactAndAudit(t *testing.T) {
 		}
 	}
 }
+
+
+func TestFormatUTCIsLexicallySortableAtSubsecondPrecision(t *testing.T) {
+	base := time.Date(2026, 12, 4, 11, 0, 0, 0, time.UTC)
+	times := []time.Time{
+		base.Add(100 * time.Millisecond),
+		base.Add(110 * time.Millisecond),
+		base.Add(900 * time.Millisecond),
+		base.Add(time.Second),
+	}
+	var previous string
+	for _, value := range times {
+		current := formatUTC(value)
+		if previous != "" && current <= previous {
+			t.Fatalf("formatted timestamps are not lexically increasing: previous=%q current=%q", previous, current)
+		}
+		previous = current
+	}
+	if got, want := formatUTC(times[0]), "2026-12-04T11:00:00.100000000Z"; got != want {
+		t.Fatalf("fixed-width timestamp = %q, want %q", got, want)
+	}
+}
+
+func TestLegacyLeaseTimestampIsNormalizedOnOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-lease.db")
+	store, err := NewBusStore(path, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.db.Exec("INSERT INTO tasks (id,title,target_role,payload,created_by,status,lease_expires,updated_at) VALUES ('legacy-lease','legacy','test','payload','test','in_progress','2026-12-04T11:00:00.1Z','2026-12-04T10:59:00Z')")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := NewBusStore(path, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	var got string
+	if err := reopened.db.QueryRow("SELECT lease_expires FROM tasks WHERE id='legacy-lease'").Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if want := "2026-12-04T11:00:00.100000000Z"; got != want {
+		t.Fatalf("normalized lease = %q, want %q", got, want)
+	}
+}
