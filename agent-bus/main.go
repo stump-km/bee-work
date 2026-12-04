@@ -457,9 +457,8 @@ func (s *BusStore) touchOwnerPresenceLocked(ctx context.Context, agentID, ownerI
 
 func (s *BusStore) listOwnerPresenceLocked(ctx context.Context, now time.Time, ownerID, clientID string) ([]AgentPresence, error) {
 	query := `
-		SELECT p.agent_id, p.role, p.note, p.last_seen, COALESCE(a.empty_strikes, 0)
+		SELECT p.agent_id, p.role, p.note, p.last_seen, 0
 		FROM owner_agent_presence p
-		LEFT JOIN agents a ON a.agent_id=p.agent_id
 		WHERE (? != '' AND p.owner_id=?) OR (? = '' AND ? != '' AND p.client_id=?)
 		ORDER BY p.agent_id ASC, p.last_seen DESC
 	`
