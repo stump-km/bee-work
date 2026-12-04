@@ -125,6 +125,29 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		}
 	}
 
+	// P1 migration: add fencing and attempt metadata to databases created by earlier versions.
+	taskColumns := map[string]bool{}
+	trows, terr := db.Query(`PRAGMA table_info(tasks)`)
+	if terr != nil { _ = db.Close(); return nil, terr }
+	for trows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := trows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil { _ = trows.Close(); _ = db.Close(); return nil, err }
+		taskColumns[name] = true
+	}
+	if err := trows.Err(); err != nil { _ = trows.Close(); _ = db.Close(); return nil, err }
+	_ = trows.Close()
+	for name, ddl := range map[string]string{
+		"claim_generation": `ALTER TABLE tasks ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0`,
+		"attempt_count": `ALTER TABLE tasks ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0`,
+		"last_error": `ALTER TABLE tasks ADD COLUMN last_error TEXT NOT NULL DEFAULT ''`,
+	} {
+		if !taskColumns[name] {
+			if _, err := db.Exec(ddl); err != nil { _ = db.Close(); return nil, fmt.Errorf("migrate tasks.%s: %w", name, err) }
+		}
+	}
+
 	return &BusStore{
 		db:          db,
 		leaseTTL:    leaseTTL,
