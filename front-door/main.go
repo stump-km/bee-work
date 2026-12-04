@@ -732,8 +732,10 @@ func (s *OAuthStore) Register(req registerRequest) (OAuthClient, string, error) 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	before := cloneOAuthData(s.data)
 	s.data.Clients = append(s.data.Clients, c)
 	if err := s.saveLocked(); err != nil {
+		s.data = before
 		return OAuthClient{}, "", err
 	}
 	return c, secret, nil
@@ -746,6 +748,7 @@ func (s *OAuthStore) CreateRequest(clientID, redirectURI, state, challenge, scop
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	before := cloneOAuthData(s.data)
 	s.data.Requests = append(s.data.Requests, AuthRequest{
 		IDHash:        hashToken(id),
 		OAuthClientID: clientID,
@@ -757,6 +760,7 @@ func (s *OAuthStore) CreateRequest(clientID, redirectURI, state, challenge, scop
 		ExpiresAt:     time.Now().Add(10 * time.Minute),
 	})
 	if err := s.saveLocked(); err != nil {
+		s.data = before
 		return "", err
 	}
 	return id, nil
@@ -781,9 +785,13 @@ func (s *OAuthStore) ConsumeRequest(id string) (AuthRequest, bool) {
 	for i := range s.data.Requests {
 		r := &s.data.Requests[i]
 		if r.IDHash == h && !r.Used && time.Now().Before(r.ExpiresAt) {
+			before := cloneOAuthData(s.data)
 			r.Used = true
 			out := *r
-			_ = s.saveLocked()
+			if err := s.saveLocked(); err != nil {
+				s.data = before
+				return AuthRequest{}, false
+			}
 			return out, true
 		}
 	}
@@ -814,6 +822,7 @@ func (s *OAuthStore) BindAndCode(id, boundClient string) (string, AuthRequest, e
 	if err != nil {
 		return "", AuthRequest{}, err
 	}
+	before := cloneOAuthData(s.data)
 	client.Status = "bound"
 	client.BoundClient = boundClient
 	req.Used = true
@@ -829,6 +838,7 @@ func (s *OAuthStore) BindAndCode(id, boundClient string) (string, AuthRequest, e
 	})
 	out := *req
 	if err := s.saveLocked(); err != nil {
+		s.data = before
 		return "", AuthRequest{}, err
 	}
 	return code, out, nil
@@ -906,6 +916,7 @@ func (s *OAuthStore) ExchangeCode(clientID, clientSecret, code, redirectURI, ver
 	if resource != "" && ac.Resource != "" && resource != ac.Resource {
 		return "", "", TokenRecord{}, errors.New("invalid_target")
 	}
+	before := cloneOAuthData(s.data)
 	ac.Used = true
 	res := ac.Resource
 	if res == "" {
@@ -913,9 +924,11 @@ func (s *OAuthStore) ExchangeCode(clientID, clientSecret, code, redirectURI, ver
 	}
 	access, refresh, rec, err = s.issueLocked(client, ac.Scope, res, "")
 	if err != nil {
+		s.data = before
 		return "", "", TokenRecord{}, err
 	}
 	if err := s.saveLocked(); err != nil {
+		s.data = before
 		return "", "", TokenRecord{}, err
 	}
 	return access, refresh, rec, nil
@@ -945,13 +958,16 @@ func (s *OAuthStore) Refresh(clientID, clientSecret, refreshToken string) (acces
 	if old.OAuthClientID != clientID || old.BoundClient != client.BoundClient {
 		return "", "", TokenRecord{}, errors.New("invalid_grant")
 	}
+	before := cloneOAuthData(s.data)
 	family, scope, resource := old.Family, old.Scope, old.Resource
 	old.Revoked = true
 	access, refresh, rec, err = s.issueLocked(client, scope, resource, family)
 	if err != nil {
+		s.data = before
 		return "", "", TokenRecord{}, err
 	}
 	if err := s.saveLocked(); err != nil {
+		s.data = before
 		return "", "", TokenRecord{}, err
 	}
 	return access, refresh, rec, nil
@@ -1007,8 +1023,13 @@ func (s *OAuthStore) RevokeToken(clientID, clientSecret, token string) error {
 		if rec.OAuthClientID != clientID || rec.Revoked {
 			return nil
 		}
+		before := cloneOAuthData(s.data)
 		rec.Revoked = true
-		return s.saveLocked()
+		if err := s.saveLocked(); err != nil {
+			s.data = before
+			return err
+		}
+		return nil
 	}
 	return nil
 }
