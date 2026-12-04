@@ -181,8 +181,8 @@ type Artifact struct {
 	UpdatedAt   string `json:"updated_at"`
 }
 
-func (b *Bus) GetArtifact(ctx context.Context, key string) (*Artifact, error) {
-	out, err := b.CallTool(ctx, "get_artifact", map[string]any{"artifact_key": key})
+func (b *Bus) GetArtifact(ctx context.Context, key, sessionID string) (*Artifact, error) {
+	out, err := b.CallTool(ctx, "get_artifact", map[string]any{"artifact_key": key, "session_id": sessionID})
 	if err != nil {
 		return nil, err
 	}
@@ -458,7 +458,7 @@ func (g *Gateway) run(sid, role, msg string, j *Job) {
 		if t.ArtifactKey != "" {
 			key = t.ArtifactKey
 		}
-		if a, err := g.bus.GetArtifact(ctx, key); err != nil {
+		if a, err := g.bus.GetArtifact(ctx, key, sid); err != nil {
 			log.Println("get_artifact failed:", pr.ID, err)
 		} else if a.Found && strings.TrimSpace(a.Content) != "" {
 			reply = a.Content
