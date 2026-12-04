@@ -87,4 +87,23 @@ func TestOAuthRevocationHTTPHandler(t *testing.T) {
 	if getRec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET revoke status = %d, want 405", getRec.Code)
 	}
+
+	missingToken := url.Values{"client_id": {"oauth-client-1"}, "client_secret": {"client-secret"}}
+	missingReq := httptest.NewRequest(http.MethodPost, "/revoke", strings.NewReader(missingToken.Encode()))
+	missingReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	missingRec := httptest.NewRecorder()
+	gate.handleRevoke(missingRec, missingReq)
+	if missingRec.Code != http.StatusBadRequest {
+		t.Fatalf("missing token status = %d, want 400", missingRec.Code)
+	}
+
+	basicForm := url.Values{"token": {"access-secret"}}
+	basicReq := httptest.NewRequest(http.MethodPost, "/revoke", strings.NewReader(basicForm.Encode()))
+	basicReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	basicReq.SetBasicAuth("oauth-client-1", "client-secret")
+	basicRec := httptest.NewRecorder()
+	gate.handleRevoke(basicRec, basicReq)
+	if basicRec.Code != http.StatusOK {
+		t.Fatalf("Basic-auth revoke status = %d, want 200; body=%s", basicRec.Code, basicRec.Body.String())
+	}
 }
