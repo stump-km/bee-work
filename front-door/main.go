@@ -368,11 +368,19 @@ type TeamRequestRecord struct {
 	DispatchMode     string            `json:"dispatch_mode"`
 	AudienceSnapshot []TeamParticipant `json:"audience_snapshot"`
 	CoordinatorID    string            `json:"coordinator_id,omitempty"`
-	ResponsePolicy   string            `json:"response_policy"`
-	Status           string            `json:"status"`
-	CreatedBy        string            `json:"created_by"`
-	CreatedAt        string            `json:"created_at"`
-	UpdatedAt        string            `json:"updated_at"`
+	ResponsePolicy      string            `json:"response_policy"`
+	IdempotencyKey      string            `json:"idempotency_key,omitempty"`
+	WakeTimeoutSeconds  int               `json:"wake_timeout_seconds,omitempty"`
+	ClaimTimeoutSeconds int               `json:"claim_timeout_seconds,omitempty"`
+	RunTimeoutSeconds   int               `json:"run_timeout_seconds,omitempty"`
+	DeadlineAt          string            `json:"deadline_at,omitempty"`
+	SuccessPolicy       string            `json:"success_policy,omitempty"`
+	Quorum              int               `json:"quorum,omitempty"`
+	RequireSynthesis    bool              `json:"require_synthesis,omitempty"`
+	Status              string            `json:"status"`
+	CreatedBy           string            `json:"created_by"`
+	CreatedAt           string            `json:"created_at"`
+	UpdatedAt           string            `json:"updated_at"`
 }
 
 type TeamDeliveryRecord struct {
@@ -383,6 +391,16 @@ type TeamDeliveryRecord struct {
 	ChildTaskID     string `json:"child_task_id"`
 	State           string `json:"state"`
 	ResultRef       string `json:"result_ref,omitempty"`
+	WakeRequestedAt string `json:"wake_requested_at,omitempty"`
+	WakeDeadlineAt  string `json:"wake_deadline_at,omitempty"`
+	WokenAt         string `json:"woken_at,omitempty"`
+	ClaimDeadlineAt string `json:"claim_deadline_at,omitempty"`
+	ClaimedAt       string `json:"claimed_at,omitempty"`
+	RunDeadlineAt   string `json:"run_deadline_at,omitempty"`
+	StartedAt       string `json:"started_at,omitempty"`
+	CompletedAt     string `json:"completed_at,omitempty"`
+	FailureStage    string `json:"failure_stage,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
 	CreatedAt       string `json:"created_at"`
 	UpdatedAt       string `json:"updated_at"`
 }
@@ -396,13 +414,21 @@ type TeamCommandInput struct {
 	RecipientAgentIDs []string `json:"recipient_agent_ids,omitempty"`
 	TargetRoles       []string `json:"target_roles,omitempty"`
 	IncludeOffline    bool     `json:"include_offline,omitempty"`
-	CoordinatorID     string   `json:"coordinator_id,omitempty"`
-	ResponsePolicy    string   `json:"response_policy,omitempty"`
+	CoordinatorID       string   `json:"coordinator_id,omitempty"`
+	IdempotencyKey      string   `json:"idempotency_key"`
+	WakeTimeoutSeconds  int      `json:"wake_timeout_seconds"`
+	ClaimTimeoutSeconds int      `json:"claim_timeout_seconds"`
+	RunTimeoutSeconds   int      `json:"run_timeout_seconds"`
+	DeadlineAt          string   `json:"deadline_at,omitempty"`
+	SuccessPolicy       string   `json:"success_policy"`
+	Quorum              int      `json:"quorum,omitempty"`
+	RequireSynthesis    bool     `json:"require_synthesis,omitempty"`
 }
 
 type TeamCommandOutput struct {
 	Request    TeamRequestRecord    `json:"request"`
 	Deliveries []TeamDeliveryRecord `json:"deliveries"`
+	NextStep   string               `json:"next_step"`
 }
 
 type TeamStatusInput struct {
@@ -413,16 +439,66 @@ type TeamStatusInput struct {
 }
 
 type TeamDeliveryStatus struct {
-	Delivery   TeamDeliveryRecord `json:"delivery"`
-	TaskStatus string             `json:"task_status"`
-	Summary    string             `json:"summary,omitempty"`
-	ArtifactKey string            `json:"artifact_key,omitempty"`
+	Delivery        TeamDeliveryRecord `json:"delivery"`
+	TaskStatus      string             `json:"task_status"`
+	Summary         string             `json:"summary,omitempty"`
+	ArtifactKey     string             `json:"artifact_key,omitempty"`
+	ResultAvailable bool               `json:"result_available"`
 }
 
 type TeamStatusOutput struct {
-	Roster     []AgentPresence      `json:"roster"`
-	Request    *TeamRequestRecord   `json:"request,omitempty"`
-	Deliveries []TeamDeliveryStatus `json:"deliveries"`
+	Roster       []AgentPresence      `json:"roster"`
+	Request      *TeamRequestRecord   `json:"request,omitempty"`
+	Deliveries   []TeamDeliveryStatus `json:"deliveries"`
+	SuccessCount int                  `json:"success_count"`
+	FailedCount  int                  `json:"failed_count"`
+	PendingCount int                  `json:"pending_count"`
+	Quorum       int                  `json:"quorum"`
+	QuorumMet    bool                 `json:"quorum_met"`
+}
+
+type TeamResultInput struct {
+	OwnerID    string `json:"owner_id,omitempty"`
+	ClientID   string `json:"client_id,omitempty"`
+	SessionID  string `json:"session_id,omitempty"`
+	RequestID  string `json:"request_id"`
+	DeliveryID string `json:"delivery_id,omitempty"`
+}
+
+type TeamResultItem struct {
+	DeliveryID      string `json:"delivery_id"`
+	ParticipantID   string `json:"participant_id"`
+	RoleSnapshot    string `json:"role_snapshot"`
+	TaskID          string `json:"task_id"`
+	TaskStatus      string `json:"task_status"`
+	Summary         string `json:"summary,omitempty"`
+	ArtifactKey     string `json:"artifact_key,omitempty"`
+	FullContent     string `json:"full_content,omitempty"`
+	ResultAvailable bool   `json:"result_available"`
+	ResultError     string `json:"result_error,omitempty"`
+	CompletedAt     string `json:"completed_at,omitempty"`
+}
+
+type TeamResultOutput struct {
+	RequestID string           `json:"request_id"`
+	Status    string           `json:"status"`
+	Results   []TeamResultItem `json:"results"`
+}
+
+type PollTeamWakeInput struct {
+	AgentID string `json:"agent_id,omitempty"`
+}
+
+type TeamWakeNotification struct {
+	ParentRequestID string `json:"parent_request_id"`
+	DeliveryID      string `json:"delivery_id"`
+	TaskID          string `json:"task_id"`
+	Title           string `json:"title"`
+	Role            string `json:"role"`
+}
+
+type PollTeamWakeOutput struct {
+	Notifications []TeamWakeNotification `json:"notifications"`
 }
 
 /* ================= Client registry ================= */
