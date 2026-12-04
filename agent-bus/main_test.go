@@ -110,6 +110,18 @@ func TestClaimGenerationRejectsExpiredOwnerAndFencesLateCompletion(t *testing.T)
     if err != nil { t.Fatal(err) }
     if completed.Status != "completed" { t.Fatalf("status = %q, want completed", completed.Status) }
 
+    // A retry after a lost response must return the original completion.
+    replay, err := callBusTool[CompleteTaskOutput](t, workerB, "complete_task", map[string]any{
+        "task_id": posted.ID, "agent_id": "worker-b", "claim_generation": second.Task.ClaimGeneration,
+        "summary": "current owner completed the task correctly",
+    })
+    if err != nil { t.Fatalf("idempotent completion retry failed: %v", err) }
+    if replay.Status != completed.Status { t.Fatalf("retry status = %q, first status = %q", replay.Status, completed.Status) }
+
+    var receiptCount int
+    if err := store.db.QueryRow(`SELECT COUNT(*) FROM completion_receipts WHERE task_id = ?`, posted.ID).Scan(&receiptCount); err != nil { t.Fatal(err) }
+    if receiptCount != 1 { t.Fatalf("completion receipts = %d, want 1", receiptCount) }
+
     var status, claimedBy string
     var generation int64
     if err := store.db.QueryRow(`SELECT status, claimed_by, claim_generation FROM tasks WHERE id = ?`, posted.ID).Scan(&status, &claimedBy, &generation); err != nil {
