@@ -51,7 +51,7 @@ This file tracks implementation against the bee-work construction handbook. A ph
 - Added Front Door middleware tests proving authenticated requests receive registry-bound Client/Owner/Role identity, disabled static credentials are rejected on the next request, and invalid credentials do not reach the handler.
 - Added commander-versus-worker default-deny allowlist tests for tools and resources.
 
-**Remaining P2 work:** exercise the complete authenticated MCP request path from Front Door through Bus (the new tests currently cover middleware and policy helpers, not the full chain); cover OAuth access-token revocation and actual registered-tool exposure for role/allowlist combinations; add per-owner presence/roster semantics; test artifact-key collision and authorization rollback paths; and complete the security audit review.
+**Remaining P2 work:** exercise the complete authenticated MCP request path from Front Door through Bus (the new tests currently cover middleware and policy helpers, not the full chain); verify OAuth access-token revocation (implemented and CI-tested in PR #7) and actual registered-tool exposure for role/allowlist combinations; add per-owner presence/roster semantics; test artifact-key collision and authorization rollback paths; and complete the security audit review.
 
 ## P3–P6 — Team Orchestrator and operations
 
