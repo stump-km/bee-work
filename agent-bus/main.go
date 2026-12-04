@@ -1277,6 +1277,52 @@ func buildServer(store *BusStore) *mcp.Server {
 		}, nil
 	})
 
+	// Team M2: owner-scoped command and status surface. The Gate injects
+	// the signed Owner/Client identity and binds the session to that Client.
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "team_command",
+		Description: "向当前 Owner 的已登记参与者定向派发、按角色广播或全体广播；每位参与者获得独立 delivery 和子任务",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in TeamCommandInput) (*mcp.CallToolResult, TeamCommandOutput, error) {
+		in.OwnerID = strings.TrimSpace(in.OwnerID)
+		in.ClientID = strings.TrimSpace(in.ClientID)
+		in.SessionID = strings.TrimSpace(in.SessionID)
+		if in.OwnerID == "" || in.ClientID == "" || in.SessionID == "" {
+			return nil, TeamCommandOutput{}, errors.New("owner_id, client_id, and session_id are required")
+		}
+		if err := validateTeamActor(ctx, in.OwnerID, in.ClientID, in.SessionID); err != nil {
+			return nil, TeamCommandOutput{}, err
+		}
+		roster, err := store.ownerRoster(ctx, in.OwnerID)
+		if err != nil { return nil, TeamCommandOutput{}, err }
+		recipients, err := selectTeamRecipients(in.DispatchMode, in.RecipientAgentIDs, in.TargetRoles, in.IncludeOffline, roster)
+		if err != nil { return nil, TeamCommandOutput{}, err }
+		parent, deliveries, err := store.createTeamRequest(ctx, CreateTeamRequestInput{
+			OwnerID: in.OwnerID, ClientID: in.ClientID, SessionID: in.SessionID,
+			Instruction: in.Instruction, DispatchMode: in.DispatchMode, Recipients: recipients,
+			CoordinatorID: in.CoordinatorID, ResponsePolicy: in.ResponsePolicy, CreatedBy: in.ClientID,
+		})
+		if err != nil { return nil, TeamCommandOutput{}, err }
+		return nil, TeamCommandOutput{Request: parent, Deliveries: deliveries}, nil
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "team_status",
+		Description: "查看当前 Owner 可见的参与者 roster；提供 request_id 时返回该团队请求及每位参与者的 delivery/子任务状态",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in TeamStatusInput) (*mcp.CallToolResult, TeamStatusOutput, error) {
+		in.OwnerID = strings.TrimSpace(in.OwnerID)
+		in.ClientID = strings.TrimSpace(in.ClientID)
+		in.SessionID = strings.TrimSpace(in.SessionID)
+		if in.OwnerID == "" || in.ClientID == "" || in.SessionID == "" {
+			return nil, TeamStatusOutput{}, errors.New("owner_id, client_id, and session_id are required")
+		}
+		if err := validateTeamActor(ctx, in.OwnerID, in.ClientID, in.SessionID); err != nil {
+			return nil, TeamStatusOutput{}, err
+		}
+		out, err := store.teamStatus(ctx, in.OwnerID, in.ClientID, in.SessionID, in.RequestID)
+		return nil, out, err
+	})
+
 	return server
 }
 
