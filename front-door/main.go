@@ -79,8 +79,10 @@ func (a signedActorRT) RoundTrip(req *http.Request) (*http.Response,error) {
 		body,err=io.ReadAll(io.LimitReader(req.Body,8<<20))
 		_ = req.Body.Close()
 		if err!=nil{return nil,err}
+		if len(body)>=8<<20{return nil,errors.New("Bus request exceeds signed body limit")}
 		req.Body=io.NopCloser(bytes.NewReader(body))
 		req.ContentLength=int64(len(body))
+		req.GetBody=func()(io.ReadCloser,error){return io.NopCloser(bytes.NewReader(body)),nil}
 	}
 	bodyHash:=sha256.Sum256(body)
 	nonce,err:=randomString(18)
