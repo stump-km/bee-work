@@ -545,12 +545,50 @@ func safeAuditField(value string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func (a *Audit) Log(client, method, tool, path string, status int) {
+type AuditEvent struct {
+	EventID       string
+	EventType     string
+	OccurredAt    string
+	ActorClientID string
+	ActorAgentID  string
+	OwnerID       string
+	SessionID     string
+	TaskID        string
+	ArtifactKey   string
+	Decision      string
+	ReasonCode    string
+	RequestID     string
+	Method        string
+	Tool          string
+	Path          string
+	Status        int
+}
+
+func (a *Audit) LogEvent(event AuditEvent) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	fmt.Fprintf(a.out, "%s client=%s method=%s tool=%s path=%s status=%d\n",
-		time.Now().UTC().Format(time.RFC3339), safeAuditField(client), safeAuditField(method),
-		safeAuditField(tool), safeAuditField(path), status)
+	now := time.Now().UTC()
+	if event.EventID == "" {
+		if id, err := randomString(12); err == nil { event.EventID = id } else { event.EventID = fmt.Sprintf("%d", now.UnixNano()) }
+	}
+	if event.OccurredAt == "" { event.OccurredAt = now.Format(time.RFC3339Nano) }
+	if event.Decision == "" {
+		if event.Status >= 200 && event.Status < 400 { event.Decision = "allow" } else { event.Decision = "deny" }
+	}
+	if event.ReasonCode == "" && event.Decision == "deny" { event.ReasonCode = fmt.Sprintf("http_status_%d", event.Status) }
+	fmt.Fprintf(a.out, "%s event_id=%s event_type=%s actor_client_id=%s actor_agent_id=%s owner_id=%s session_id=%s task_id=%s artifact_key=%s decision=%s reason_code=%s request_id=%s method=%s tool=%s path=%s status=%d\n",
+		safeAuditField(event.OccurredAt), safeAuditField(event.EventID), safeAuditField(event.EventType),
+		safeAuditField(event.ActorClientID), safeAuditField(event.ActorAgentID), safeAuditField(event.OwnerID),
+		safeAuditField(event.SessionID), safeAuditField(event.TaskID), safeAuditField(event.ArtifactKey),
+		safeAuditField(event.Decision), safeAuditField(event.ReasonCode), safeAuditField(event.RequestID),
+		safeAuditField(event.Method), safeAuditField(event.Tool), safeAuditField(event.Path), event.Status)
+}
+
+func (a *Audit) Log(client, method, tool, path string, status int) {
+	a.LogEvent(AuditEvent{
+		EventType: "http_request", ActorClientID: client,
+		Method: method, Tool: tool, Path: path, Status: status,
+	})
 }
 
 /* ================= OAuth 2.1 authorization server =================
