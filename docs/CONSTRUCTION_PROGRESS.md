@@ -63,7 +63,7 @@ This file tracks implementation against the bee-work construction handbook. A ph
 - Chat Gateway now uses a dedicated owner-scoped `chat_state` feed and session-only artifact reads. Its service Owner ID cannot widen artifact reads across browser sessions; ordinary owner clients cannot invoke the internal chat feed.
 - Local development stack now exercises the same topology: Bus → Front Door → Chat Gateway / Worker. The internal Bus token is not passed to either service.
 
-**P2 source-code acceptance:** complete. Security review and its residual risks are recorded in docs/SECURITY_AUDIT.md. Regression coverage now includes Gate-only Bus credentials, Worker identity injection, Chat Gateway owner/session isolation, OAuth revocation, audit-field completeness, and secret redaction. **Deployment acceptance remains open:** verify production service units keep Bus loopback-only and distribute only per-client Gate credentials to Workers and Chat Gateway. Do not expose Bus directly; doing so requires an independently verifiable signed actor context.
+**P2 acceptance:** complete for the repository and local-stack deployment. Gate-only Bus credentials, HMAC-signed actor context verified by Bus, Worker identity binding, Chat Gateway owner/session isolation, OAuth revocation, structured audit fields, and secret redaction all pass CI and the local end-to-end smoke test. Production service-unit verification remains a deployment-time checklist item; the Bus token must remain Gate-only.
 
 ## P3–P6 — Team Orchestrator and operations
 
