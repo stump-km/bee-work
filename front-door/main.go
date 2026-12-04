@@ -2364,6 +2364,31 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 		})
 	}
 
+	if c.allowsTool("team_result") && strings.EqualFold(strings.TrimSpace(c.Role), "commander") && strings.TrimSpace(c.OwnerID) != "" {
+		mcp.AddTool(server, &mcp.Tool{
+			Name: "team_result",
+			Description: "按团队请求或单个 delivery 读取参与者原始结果；只返回当前 Owner/Client 会话范围内的数据",
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		}, func(ctx context.Context, req *mcp.CallToolRequest, in TeamResultInput) (*mcp.CallToolResult, TeamResultOutput, error) {
+			in.OwnerID = strings.TrimSpace(c.OwnerID)
+			in.ClientID = clientIDForClient(c)
+			in.SessionID = "mcp-client:" + in.ClientID
+			out, err := forwardAs[TeamResultInput, TeamResultOutput](ctx, b, c, "team_result", in)
+			return nil, out, err
+		})
+	}
+	if c.allowsTool("poll_team_wake") && strings.TrimSpace(c.AgentID) != "" &&
+		!strings.EqualFold(strings.TrimSpace(c.Role), "commander") && !strings.EqualFold(strings.TrimSpace(c.Role), "admin") {
+		mcp.AddTool(server, &mcp.Tool{
+			Name: "poll_team_wake",
+			Description: "领取当前 Agent 的 Team delivery 唤醒通知；收到通知后再调用 claim_next_task",
+		}, func(ctx context.Context, req *mcp.CallToolRequest, in PollTeamWakeInput) (*mcp.CallToolResult, PollTeamWakeOutput, error) {
+			in.AgentID = strings.TrimSpace(c.AgentID)
+			out, err := forwardAs[PollTeamWakeInput, PollTeamWakeOutput](ctx, b, c, "poll_team_wake", in)
+			return nil, out, err
+		})
+	}
+
 	if c.allowsResource("bus://state") && strings.EqualFold(strings.TrimSpace(c.Role), "admin") {
 		server.AddResource(&mcp.Resource{
 			URI:         "bus://state",
