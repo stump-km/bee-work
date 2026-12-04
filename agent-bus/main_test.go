@@ -163,6 +163,80 @@ func TestConcurrentWorkersOnlyOneClaimsTask(t *testing.T) {
     if claims != 1 { t.Fatalf("successful claims = %d, want exactly 1", claims) }
 }
 
+func TestArtifactAndStateAreScopedToOwnerOrSession(t *testing.T) {
+    store := newTestStore(t, time.Minute)
+    owner := testBusClient(t, store)
+    worker := testBusClient(t, store)
+
+    posted, err := callBusTool[PostTaskOutput](t, owner, "post_task", map[string]any{
+        "title": "owner scoped artifact", "target_role": "tester", "payload": "artifact ownership test",
+        "owner_id": "owner-a", "client_id": "client-a", "session_id": "session-a",
+        "artifact_key": "artifact-owner-a",
+    })
+    if err != nil { t.Fatal(err) }
+    claimed, err := callBusTool[ClaimTaskOutput](t, worker, "claim_next_task", map[string]any{
+        "role": "tester", "agent_id": "worker-a",
+    })
+    if err != nil { t.Fatal(err) }
+    if !claimed.Found { t.Fatal("worker did not claim owner-scoped task") }
+
+    _, err = callBusTool[CompleteTaskOutput](t, worker, "complete_task", map[string]any{
+        "task_id": posted.ID, "agent_id": "worker-a", "claim_generation": claimed.Task.ClaimGeneration,
+        "summary": "artifact ownership completion passed", "full_content": "private artifact body",
+        "artifact_key": "artifact-owner-a",
+    })
+    if err != nil { t.Fatal(err) }
+
+    deniedOwner, err := callBusTool[GetArtifactOutput](t, owner, "get_artifact", map[string]any{
+        "artifact_key": "artifact-owner-a", "owner_id": "owner-b",
+    })
+    if err != nil { t.Fatal(err) }
+    if deniedOwner.Found { t.Fatal("foreign owner read another owner's artifact") }
+
+    deniedSession, err := callBusTool[GetArtifactOutput](t, owner, "get_artifact", map[string]any{
+        "artifact_key": "artifact-owner-a", "session_id": "session-b",
+    })
+    if err != nil { t.Fatal(err) }
+    if deniedSession.Found { t.Fatal("foreign session read another session's artifact") }
+
+    allowed, err := callBusTool[GetArtifactOutput](t, owner, "get_artifact", map[string]any{
+        "artifact_key": "artifact-owner-a", "owner_id": "owner-a",
+    })
+    if err != nil { t.Fatal(err) }
+    if !allowed.Found || allowed.Content != "private artifact body" {
+        t.Fatalf("owner artifact read failed: %+v", allowed)
+    }
+
+    bySession, err := callBusTool[GetArtifactOutput](t, owner, "get_artifact", map[string]any{
+        "artifact_key": "artifact-owner-a", "session_id": "session-a",
+    })
+    if err != nil { t.Fatal(err) }
+    if !bySession.Found { t.Fatal("matching session could not read its artifact") }
+
+    if _, err := callBusTool[GetArtifactOutput](t, owner, "get_artifact", map[string]any{
+        "artifact_key": "artifact-owner-a",
+    }); err == nil {
+        t.Fatal("artifact read without owner/session context was accepted")
+    }
+
+    if _, err := callBusTool[PostTaskOutput](t, owner, "post_task", map[string]any{
+        "title": "other owner task", "target_role": "tester", "payload": "separate tenant",
+        "owner_id": "owner-b", "client_id": "client-b",
+    }); err != nil { t.Fatal(err) }
+
+    ownerState, err := callBusTool[BusStateSnapshot](t, owner, "bus_state", map[string]any{"owner_id": "owner-a"})
+    if err != nil { t.Fatal(err) }
+    if len(ownerState.Tasks) != 1 || ownerState.Tasks[0].ID != posted.ID {
+        t.Fatalf("owner-scoped state returned unexpected tasks: %+v", ownerState.Tasks)
+    }
+    clientState, err := callBusTool[BusStateSnapshot](t, owner, "bus_state", map[string]any{"client_id": "client-b"})
+    if err != nil { t.Fatal(err) }
+    if len(clientState.Tasks) != 1 || clientState.Tasks[0].OwnerID != "owner-b" {
+        t.Fatalf("client-scoped state returned unexpected tasks: %+v", clientState.Tasks)
+    }
+    if len(ownerState.Agents) != 0 { t.Fatal("tenant-scoped state leaked global agent presence") }
+}
+
 func TestLegacyWorkerCanHeartbeatAndCompleteFirstAttempt(t *testing.T) {
     store := newTestStore(t, time.Minute)
     owner := testBusClient(t, store)
