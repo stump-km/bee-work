@@ -86,10 +86,17 @@ files (`clients.json`, `oauth.json`, `gate.env`, `*.token`, `*.url`,
 
 ## Deployment shape (private instance)
 
-- Bus: systemd `agent-bus-mcp` on the host, loopback :8484.
+- Bus: systemd `agent-bus-mcp` on the host, loopback :8484. Its HTTP
+  bearer token is an internal credential held only by Front Door.
 - Gate: systemd `front-door.service`, loopback :8585, published through
   a tunnel at the owner's domain; the public base URL is configuration,
   not code.
+- DeepSeek and other Workers connect to Gate with separate registry-issued
+  tokens. Each token binds one Agent ID, role, and allowlist; do not place
+  the Bus token in Worker service environments.
+- Chat Gateway connects to Gate with its own `chat-gateway` service
+  identity. It uses an owner-scoped task feed and session-scoped artifact
+  reads; do not give it the Bus token.
 - A bus-to-hub wake watcher rings a chat room for each new task, so
   posting a task actually wakes its target agent.
 
