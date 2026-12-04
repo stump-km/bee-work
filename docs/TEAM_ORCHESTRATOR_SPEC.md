@@ -6,7 +6,7 @@
 
 ## Implementation status
 
-The repository implementation is staged against this specification. P3 M0/M1 adds the durable parent/delivery model and recipient-aware claim path in `agent-bus`: `team_requests`, `team_deliveries`, and task routing fields `routing_kind`, `recipient_agent_id`, `parent_request_id`, and `delivery_id`. Existing tasks migrate as `role_queue`; targeted tasks use `participant` routing and require both the registered Agent ID and role snapshot to match. Parent creation and initial fan-out are atomic. This stage intentionally does not expose owner-facing team tools or implement audience discovery, wake tracking, aggregation, coordinator delegation, cancellation, or retries; those belong to M2–M5.
+The repository implementation is staged against this specification. P3 M0/M1 adds the durable parent/delivery model and recipient-aware claim path in `agent-bus`: `team_requests`, `team_deliveries`, and task routing fields `routing_kind`, `recipient_agent_id`, `parent_request_id`, and `delivery_id`. Existing tasks migrate as `role_queue`; targeted tasks use `participant` routing and require both the registered Agent ID and role snapshot to match. Parent creation and initial fan-out are atomic. P4 M2 adds owner-only `team_command` and `team_status` tools through Front Door, registry-bound Owner/Client identity, client-bound team session scope, and owner-scoped direct/role/broadcast audience resolution. Role and broadcast commands select available/recently-active participants by default; offline inclusion is explicit. M3 wake tracking, result retrieval, delivery/parent state aggregation, coordinator delegation, cancellation, retries, and UI remain future work.
 
 ## 1. Product requirement
 
