@@ -44,6 +44,7 @@ type BusStore struct {
 	mu          sync.Mutex
 	leaseTTL    time.Duration
 	presenceTTL time.Duration
+	now         func() time.Time
 }
 
 func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
@@ -235,6 +236,7 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		db:          db,
 		leaseTTL:    leaseTTL,
 		presenceTTL: 2 * time.Minute,
+		now:         time.Now,
 	}, nil
 }
 
@@ -247,6 +249,13 @@ func (s *BusStore) Close() error {
 // zeros, which makes variable-width timestamp strings unsafe to order.
 func formatUTC(t time.Time) string {
 	return t.UTC().Format("2006-01-02T15:04:05.000000000Z")
+}
+
+func (s *BusStore) currentTime() time.Time {
+	if s.now != nil {
+		return s.now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 func normalizeLeaseTimestamps(db *sql.DB) error {
@@ -586,7 +595,7 @@ func (s *BusStore) snapshotLocked(ctx context.Context) (BusStateSnapshot, error)
 	}
 	_ = artRows.Close()
 
-	agents, err := s.listPresenceLocked(ctx, time.Now().UTC())
+	agents, err := s.listPresenceLocked(ctx, s.currentTime())
 	if err != nil {
 		return BusStateSnapshot{}, err
 	}
@@ -660,8 +669,9 @@ func buildServer(store *BusStore) *mcp.Server {
 		if creator == "" {
 			creator = "orchestrator"
 		}
-		nowStr := formatUTC(time.Now())
-		tempID := fmt.Sprintf("tmp-%d", time.Now().UnixNano())
+		now := store.currentTime()
+		nowStr := formatUTC(now)
+		tempID := fmt.Sprintf("tmp-%d", now.UnixNano())
 
 		tx, err := store.db.BeginTx(ctx, nil)
 		if err != nil {
@@ -715,7 +725,7 @@ func buildServer(store *BusStore) *mcp.Server {
 		store.mu.Lock()
 		defer store.mu.Unlock()
 
-		now := time.Now().UTC()
+		now := store.currentTime()
 		if err := store.reclaimExpiredLeasesLocked(ctx, now); err != nil {
 			return nil, ClaimTaskOutput{}, err
 		}
@@ -825,10 +835,10 @@ func buildServer(store *BusStore) *mcp.Server {
 
 		res, err := store.db.ExecContext(ctx, `
 			UPDATE tasks
-			SET lease_expires = ?, updated_at = ?
+			SET lease_expires = CASE WHEN lease_expires > ? THEN lease_expires ELSE ? END, updated_at = ?
 			WHERE id = ? AND status = 'in_progress' AND claimed_by = ?
 			  AND claim_generation = ? AND lease_expires > ?
-		`, leaseExp, nowStr, taskID, agentID, generation, nowStr)
+		`, leaseExp, leaseExp, nowStr, taskID, agentID, generation, nowStr)
 		if err != nil {
 			return nil, HeartbeatTaskOutput{}, err
 		}
@@ -843,6 +853,9 @@ func buildServer(store *BusStore) *mcp.Server {
 		// A heartbeat renews presence as well as the lease.
 		_ = store.touchPresenceLocked(ctx, agentID, "", "", now)
 
+		if err := store.db.QueryRowContext(ctx, `SELECT lease_expires FROM tasks WHERE id=?`, taskID).Scan(&leaseExp); err != nil {
+			return nil, HeartbeatTaskOutput{}, err
+		}
 		return nil, HeartbeatTaskOutput{
 			TaskID:       taskID,
 			LeaseExpires: leaseExp,
@@ -933,7 +946,7 @@ func buildServer(store *BusStore) *mcp.Server {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO completion_receipts(idempotency_key,task_id,claim_generation,actor_id,status,artifact_key,created_at) VALUES(?,?,?,?,?,?,?)`, idempotencyKey, taskID, generationToken, agentID, status, artKey, nowStr); err != nil { return nil, CompleteTaskOutput{}, err }
 		if err := tx.Commit(); err != nil { return nil, CompleteTaskOutput{}, err }
 		// Completing a task is also proof of life.
-		_ = store.touchPresenceLocked(ctx, agentID, "", "", time.Now().UTC())
+		_ = store.touchPresenceLocked(ctx, agentID, "", "", store.currentTime())
 
 		return nil, CompleteTaskOutput{
 			ID:          taskID,
