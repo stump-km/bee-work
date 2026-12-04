@@ -60,7 +60,9 @@ This file tracks implementation against the bee-work construction handbook. A ph
 - Front Door Bus MCP handshakes now inherit the caller's operation context; per-call HTTP transports close idle connections after session shutdown. A regression test covers a non-responsive Bus handshake.
 - Added tenant-scoped agent presence records keyed by Agent/Owner/Client. Claim, heartbeat, completion, and authenticated presence pings refresh the relevant tenant association; owner-scoped board snapshots expose only associated agents, while admin snapshots retain the global roster.
 
-**Remaining P2 work:** complete the security audit review. Artifact-key collision rollback and authorization rejection rollback are covered by regression tests.
+**Security audit fixes completed:** OAuth redirect URI restrictions; persistence-failure rollback across registration, consent, code exchange, refresh, and revocation; constant-time token-digest comparison; refresh-token reuse family revocation; and audit-field sanitization. Artifact-key collision rollback and authorization rejection rollback are covered by regression tests.
+
+**Remaining P2 work:** finish the audit-event schema and access-control acceptance review, including explicit tests for admin-only global views and audit secret exclusion. P2 is not marked complete until the remaining manual acceptance items have evidence.
 
 ## P3–P6 — Team Orchestrator and operations
 
