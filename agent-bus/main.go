@@ -83,6 +83,16 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 	);
 	CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, event_id);
 
+	CREATE TABLE IF NOT EXISTS completion_receipts (
+		idempotency_key TEXT PRIMARY KEY,
+		task_id TEXT NOT NULL,
+		claim_generation INTEGER NOT NULL,
+		actor_id TEXT NOT NULL,
+		status TEXT NOT NULL,
+		artifact_key TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL
+	);
+
 	CREATE TABLE IF NOT EXISTS artifacts (
 		artifact_key TEXT PRIMARY KEY,
 		content TEXT NOT NULL,
@@ -696,6 +706,14 @@ func buildServer(store *BusStore) *mcp.Server {
 		}
 		now := time.Now().UTC()
 		nowStr := formatUTC(now)
+		idempotencyKey := fmt.Sprintf("%s:%d:complete", taskID, in.ClaimGeneration)
+		var receiptActor, receiptStatus, receiptArtifact string
+		receiptErr := store.db.QueryRowContext(ctx, `SELECT actor_id, status, artifact_key FROM completion_receipts WHERE idempotency_key = ?`, idempotencyKey).Scan(&receiptActor, &receiptStatus, &receiptArtifact)
+		if receiptErr == nil {
+			if receiptActor != agentID { return nil, CompleteTaskOutput{}, errors.New("completion receipt belongs to another agent") }
+			return nil, CompleteTaskOutput{ID: taskID, Status: receiptStatus, ArtifactKey: receiptArtifact}, nil
+		}
+		if !errors.Is(receiptErr, sql.ErrNoRows) { return nil, CompleteTaskOutput{}, receiptErr }
 		var existingArtifactKey, statusNow, claimedNow, leaseExpires string
 		var generation int64
 		err := store.db.QueryRowContext(ctx, `SELECT artifact_key, status, claimed_by, claim_generation, lease_expires FROM tasks WHERE id = ?`, taskID).Scan(&existingArtifactKey, &statusNow, &claimedNow, &generation, &leaseExpires)
@@ -732,7 +750,9 @@ func buildServer(store *BusStore) *mcp.Server {
 		tx, err := store.db.BeginTx(ctx, nil)
 		if err != nil { return nil, CompleteTaskOutput{}, err }
 		defer func() { _ = tx.Rollback() }()
-		res, err := tx.ExecContext(ctx, `UPDATE tasks SET status=?, claimed_by=?, summary=?, artifact_key=?, lease_expires='', last_error=?, updated_at=? WHERE id=? AND status='in_progress' AND claimed_by=? AND claim_generation=? AND lease_expires > ?`, status, agentID, in.Summary, artKey, map[bool]string{true: strings.TrimSpace(in.Summary)}[in.Failed], nowStr, taskID, agentID, in.ClaimGeneration, nowStr)
+		lastError := ""
+		if in.Failed { lastError = strings.TrimSpace(in.Summary) }
+		res, err := tx.ExecContext(ctx, `UPDATE tasks SET status=?, claimed_by=?, summary=?, artifact_key=?, lease_expires='', last_error=?, updated_at=? WHERE id=? AND status='in_progress' AND claimed_by=? AND claim_generation=? AND lease_expires > ?`, status, agentID, in.Summary, artKey, lastError, nowStr, taskID, agentID, in.ClaimGeneration, nowStr)
 		if err != nil { return nil, CompleteTaskOutput{}, err }
 		n, err := res.RowsAffected()
 		if err != nil { return nil, CompleteTaskOutput{}, err }
@@ -742,6 +762,7 @@ func buildServer(store *BusStore) *mcp.Server {
 			if err != nil { return nil, CompleteTaskOutput{}, err }
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,claim_generation,occurred_at,details) VALUES(?,?,?,?,?,?)`, taskID, status, agentID, in.ClaimGeneration, nowStr, strings.TrimSpace(in.Summary)); err != nil { return nil, CompleteTaskOutput{}, err }
+		if _, err := tx.ExecContext(ctx, `INSERT INTO completion_receipts(idempotency_key,task_id,claim_generation,actor_id,status,artifact_key,created_at) VALUES(?,?,?,?,?,?,?)`, idempotencyKey, taskID, in.ClaimGeneration, agentID, status, artKey, nowStr); err != nil { return nil, CompleteTaskOutput{}, err }
 		if err := tx.Commit(); err != nil { return nil, CompleteTaskOutput{}, err }
 		// Completing a task is also proof of life.
 		_ = store.touchPresenceLocked(ctx, agentID, "", "", time.Now().UTC())
