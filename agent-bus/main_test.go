@@ -213,6 +213,15 @@ func TestArtifactAndStateAreScopedToOwnerOrSession(t *testing.T) {
     if err != nil { t.Fatal(err) }
     if !bySession.Found { t.Fatal("matching session could not read its artifact") }
 
+    var eventOwner, eventClient, eventSession, reasonCode string
+    if err := store.db.QueryRow(`SELECT owner_id, client_id, session_id, reason_code FROM task_events WHERE task_id=? AND event_type=?`, posted.ID, "completed").Scan(&eventOwner, &eventClient, &eventSession, &reasonCode); err != nil { t.Fatal(err) }
+    if eventOwner != "owner-a" || eventClient != "client-a" || eventSession != "session-a" || reasonCode != "task_completed" {
+        t.Fatalf("audit context mismatch: owner=%s client=%s session=%s reason=%s", eventOwner, eventClient, eventSession, reasonCode)
+    }
+    if _, err := store.db.Exec(`UPDATE task_events SET details='tampered' WHERE task_id=?`, posted.ID); err == nil {
+        t.Fatal("append-only audit event was mutable")
+    }
+
     if _, err := callBusTool[GetArtifactOutput](t, owner, "get_artifact", map[string]any{
         "artifact_key": "artifact-owner-a",
     }); err == nil {
