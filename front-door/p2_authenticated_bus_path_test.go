@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -31,7 +32,7 @@ func TestAuthenticatedFrontDoorRequestReachesBusWithRegistryIdentity(t *testing.
 		}
 		busHandler.ServeHTTP(w, r)
 	}))
-	defer busHTTP.Close()
+	t.Cleanup(busHTTP.Close)
 
 	registry := &RegistryStore{path: filepath.Join(t.TempDir(), "clients.json")}
 	if err := registry.Upsert(Client{
@@ -54,12 +55,14 @@ func TestAuthenticatedFrontDoorRequestReachesBusWithRegistryIdentity(t *testing.
 		return gate.buildServer(client)
 	}, nil)
 	gateHTTP := httptest.NewServer(gate.authAudit(gateHandler))
-	defer gateHTTP.Close()
+	t.Cleanup(gateHTTP.Close)
 
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	connect := func(token string) *mcp.ClientSession {
 		t.Helper()
 		client := mcp.NewClient(&mcp.Implementation{Name: "gate-integration-test", Version: "test"}, nil)
-		session, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{
+		session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 			Endpoint: gateHTTP.URL,
 			HTTPClient: &http.Client{Transport: authRT{tok: token, base: http.DefaultTransport}},
 		}, nil)
@@ -69,7 +72,7 @@ func TestAuthenticatedFrontDoorRequestReachesBusWithRegistryIdentity(t *testing.
 	}
 
 	ownerSession := connect("owner-token")
-	postResult, err := ownerSession.CallTool(context.Background(), &mcp.CallToolParams{
+	postResult, err := ownerSession.CallTool(ctx, &mcp.CallToolParams{
 		Name: "post_task",
 		Arguments: map[string]any{
 			"title": "integration task", "target_role": "researcher", "payload": "verify identity binding",
@@ -82,7 +85,7 @@ func TestAuthenticatedFrontDoorRequestReachesBusWithRegistryIdentity(t *testing.
 		t.Fatalf("Bus received untrusted task identity: owner=%q client=%q creator=%q", receivedPost.OwnerID, receivedPost.ClientID, receivedPost.CreatedBy)
 	}
 
-	cancelResult, err := ownerSession.CallTool(context.Background(), &mcp.CallToolParams{
+	cancelResult, err := ownerSession.CallTool(ctx, &mcp.CallToolParams{
 		Name: "cancel_task", Arguments: map[string]any{"task_id": "task-0001", "owner_id": "attacker-owner"},
 	})
 	if err != nil { t.Fatalf("authenticated cancel_task through Gate failed: %v", err) }
@@ -92,7 +95,7 @@ func TestAuthenticatedFrontDoorRequestReachesBusWithRegistryIdentity(t *testing.
 	}
 
 	workerSession := connect("worker-token")
-	workerResult, err := workerSession.CallTool(context.Background(), &mcp.CallToolParams{
+	workerResult, err := workerSession.CallTool(ctx, &mcp.CallToolParams{
 		Name: "cancel_task", Arguments: map[string]any{"task_id": "task-0001", "owner_id": "owner-real"},
 	})
 	if err != nil { t.Fatalf("worker call failed at transport layer: %v", err) }
