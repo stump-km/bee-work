@@ -1954,10 +1954,19 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Name:        "get_artifact",
 			Description: "按 artifact_key 读取上游 Agent 写入的完整共享产物内容",
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in GetArtifactInput) (*mcp.CallToolResult, GetArtifactOutput, error) {
-			ownerID := ownerIDForClient(c)
-			if ownerID == "" { return nil, GetArtifactOutput{}, errors.New("this client has no bound Owner ID") }
-			in.OwnerID = ownerID
-			in.SessionID = ""
+			if strings.EqualFold(strings.TrimSpace(c.Role), "chat-gateway") {
+				// The Gateway is a trusted service account, but each artifact read
+				// must remain bound to the browser session that created the task.
+				in.OwnerID = ""
+				if strings.TrimSpace(in.SessionID) == "" {
+					return nil, GetArtifactOutput{}, errors.New("session_id is required for chat-gateway artifact reads")
+				}
+			} else {
+				ownerID := ownerIDForClient(c)
+				if ownerID == "" { return nil, GetArtifactOutput{}, errors.New("this client has no bound Owner ID") }
+				in.OwnerID = ownerID
+				in.SessionID = ""
+			}
 			out, err := forward[GetArtifactInput, GetArtifactOutput](ctx, b, "get_artifact", in)
 			return nil, out, err
 		})
