@@ -318,8 +318,9 @@ type ClaimTaskOutput struct {
 }
 
 type HeartbeatTaskInput struct {
-	TaskID  string `json:"task_id" jsonschema:"正在执行的任务 ID"`
-	AgentID string `json:"agent_id" jsonschema:"当前认领该任务的 Agent ID"`
+	TaskID          string `json:"task_id" jsonschema:"正在执行的任务 ID"`
+	AgentID         string `json:"agent_id" jsonschema:"当前认领该任务的 Agent ID"`
+	ClaimGeneration int64  `json:"claim_generation" jsonschema:"本次认领返回的代次令牌"`
 }
 
 type HeartbeatTaskOutput struct {
@@ -328,8 +329,9 @@ type HeartbeatTaskOutput struct {
 }
 
 type CompleteTaskInput struct {
-	TaskID      string `json:"task_id" jsonschema:"要更新的任务 ID"`
-	AgentID     string `json:"agent_id" jsonschema:"执行该任务的 Agent ID"`
+	TaskID          string `json:"task_id" jsonschema:"要更新的任务 ID"`
+	AgentID         string `json:"agent_id" jsonschema:"执行该任务的 Agent ID"`
+	ClaimGeneration int64  `json:"claim_generation" jsonschema:"本次认领返回的代次令牌"`
 	Summary     string `json:"summary" jsonschema:"简短执行摘要（建议控制在几百字内，避免撑爆下游上下文）"`
 	FullContent string `json:"full_content,omitempty" jsonschema:"可选：完整输出/报告/代码正文，存入共享产物供按需读取"`
 	ArtifactKey string `json:"artifact_key,omitempty" jsonschema:"可选：存入共享产物的键名（若未填则沿用任务预设键名）"`
@@ -368,7 +370,8 @@ type PingPresenceOutput struct {
 // (full task text is fetched via claim/get flows, not the board), and
 // the summary truncated to at most 200 characters.
 type SlimTask struct {
-	ID           string `json:"id"`
+	ID              string `json:"id"`
+	ClaimGeneration int64  `json:"claim_generation"`
 	SessionID    string `json:"session_id,omitempty"`
 	Title        string `json:"title"`
 	TargetRole   string `json:"target_role"`
@@ -402,7 +405,7 @@ func truncateRunes(s string, n int) string {
 // snapshotLocked builds the slim state snapshot. Callers must hold s.mu.
 func (s *BusStore) snapshotLocked(ctx context.Context) (BusStateSnapshot, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, session_id, title, target_role, created_by, claimed_by, status, summary, artifact_key, lease_expires, updated_at
+		SELECT id, session_id, title, target_role, created_by, claimed_by, status, summary, artifact_key, lease_expires, claim_generation, updated_at
 		FROM tasks
 		ORDER BY seq ASC
 	`)
@@ -415,7 +418,7 @@ func (s *BusStore) snapshotLocked(ctx context.Context) (BusStateSnapshot, error)
 		if err := rows.Scan(
 			&t.ID, &t.SessionID, &t.Title, &t.TargetRole,
 			&t.CreatedBy, &t.ClaimedBy, &t.Status, &t.Summary,
-			&t.ArtifactKey, &t.LeaseExpires, &t.UpdatedAt,
+			&t.ArtifactKey, &t.LeaseExpires, &t.ClaimGeneration, &t.UpdatedAt,
 		); err != nil {
 			_ = rows.Close()
 			return BusStateSnapshot{}, err
