@@ -1,0 +1,191 @@
+package main
+
+import (
+    "context"
+    "database/sql"
+    "fmt"
+    "encoding/json"
+    "net/http"
+    "net/http/httptest"
+    "path/filepath"
+    "sync"
+    "testing"
+    "time"
+
+    "github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func testBusClient(t *testing.T, store *BusStore) *mcp.ClientSession {
+    t.Helper()
+    handler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+        return buildServer(store)
+    }, nil)
+    server := httptest.NewServer(handler)
+    t.Cleanup(server.Close)
+
+    client := mcp.NewClient(&mcp.Implementation{Name: "agent-bus-test", Version: "test"}, nil)
+    session, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{Endpoint: server.URL}, nil)
+    if err != nil {
+        t.Fatalf("connect MCP test client: %v", err)
+    }
+    t.Cleanup(func() { _ = session.Close() })
+    return session
+}
+
+func callBusTool[T any](t *testing.T, session *mcp.ClientSession, name string, args map[string]any) (T, error) {
+    t.Helper()
+    var out T
+    result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: args})
+    if err != nil {
+        return out, err
+    }
+    if result.IsError {
+        return out, fmt.Errorf("tool %s returned error: %s", name, resultText(result))
+    }
+    raw, err := json.Marshal(result.StructuredContent)
+    if err != nil {
+        return out, err
+    }
+    err = json.Unmarshal(raw, &out)
+    return out, err
+}
+
+func newTestStore(t *testing.T, lease time.Duration) *BusStore {
+    t.Helper()
+    store, err := NewBusStore(filepath.Join(t.TempDir(), "bus.db"), lease)
+    if err != nil {
+        t.Fatalf("create bus store: %v", err)
+    }
+    t.Cleanup(func() { _ = store.Close() })
+    return store
+}
+
+func TestClaimGenerationRejectsExpiredOwnerAndFencesLateCompletion(t *testing.T) {
+    store := newTestStore(t, time.Minute)
+    owner := testBusClient(t, store)
+    workerA := testBusClient(t, store)
+    workerB := testBusClient(t, store)
+
+    posted, err := callBusTool[PostTaskOutput](t, owner, "post_task", map[string]any{
+        "title": "fencing test", "target_role": "tester", "payload": "exercise lease fencing",
+    })
+    if err != nil { t.Fatal(err) }
+
+    first, err := callBusTool[ClaimTaskOutput](t, workerA, "claim_next_task", map[string]any{
+        "role": "tester", "agent_id": "worker-a",
+    })
+    if err != nil { t.Fatal(err) }
+    if !first.Found || first.Task == nil { t.Fatal("worker A did not claim task") }
+    oldGeneration := first.Task.ClaimGeneration
+    if oldGeneration != 1 { t.Fatalf("first claim generation = %d, want 1", oldGeneration) }
+
+    // Simulate a lease expiring while the old worker is still alive.
+    if _, err := store.db.Exec(`UPDATE tasks SET lease_expires = ? WHERE id = ?`, formatUTC(time.Now().UTC().Add(-time.Second)), posted.ID); err != nil {
+        t.Fatal(err)
+    }
+    _, err = callBusTool[HeartbeatTaskOutput](t, workerA, "heartbeat_task", map[string]any{
+        "task_id": posted.ID, "agent_id": "worker-a", "claim_generation": oldGeneration,
+    })
+    if err == nil { t.Fatal("expired heartbeat was accepted") }
+
+    second, err := callBusTool[ClaimTaskOutput](t, workerB, "claim_next_task", map[string]any{
+        "role": "tester", "agent_id": "worker-b",
+    })
+    if err != nil { t.Fatal(err) }
+    if !second.Found || second.Task == nil { t.Fatal("worker B did not reclaim task") }
+    if second.Task.ClaimGeneration <= oldGeneration {
+        t.Fatalf("new generation = %d, old generation = %d", second.Task.ClaimGeneration, oldGeneration)
+    }
+
+    _, err = callBusTool[CompleteTaskOutput](t, workerA, "complete_task", map[string]any{
+        "task_id": posted.ID, "agent_id": "worker-a", "claim_generation": oldGeneration,
+        "summary": "late result from stale owner must never win",
+    })
+    if err == nil { t.Fatal("stale owner completion was accepted") }
+
+    completed, err := callBusTool[CompleteTaskOutput](t, workerB, "complete_task", map[string]any{
+        "task_id": posted.ID, "agent_id": "worker-b", "claim_generation": second.Task.ClaimGeneration,
+        "summary": "current owner completed the task correctly",
+    })
+    if err != nil { t.Fatal(err) }
+    if completed.Status != "completed" { t.Fatalf("status = %q, want completed", completed.Status) }
+
+    var status, claimedBy string
+    var generation int64
+    if err := store.db.QueryRow(`SELECT status, claimed_by, claim_generation FROM tasks WHERE id = ?`, posted.ID).Scan(&status, &claimedBy, &generation); err != nil {
+        t.Fatal(err)
+    }
+    if status != "completed" || claimedBy != "worker-b" || generation != second.Task.ClaimGeneration {
+        t.Fatalf("final task state status=%s owner=%s generation=%d", status, claimedBy, generation)
+    }
+}
+
+func TestConcurrentWorkersOnlyOneClaimsTask(t *testing.T) {
+    store := newTestStore(t, time.Minute)
+    owner := testBusClient(t, store)
+    if _, err := callBusTool[PostTaskOutput](t, owner, "post_task", map[string]any{
+        "title": "single claim", "target_role": "tester", "payload": "one worker only",
+    }); err != nil { t.Fatal(err) }
+
+    clients := []*mcp.ClientSession{testBusClient(t, store), testBusClient(t, store)}
+    var wg sync.WaitGroup
+    found := make(chan bool, len(clients))
+    errs := make(chan error, len(clients))
+    for i, client := range clients {
+        wg.Add(1)
+        go func(i int, client *mcp.ClientSession) {
+            defer wg.Done()
+            out, err := callBusTool[ClaimTaskOutput](t, client, "claim_next_task", map[string]any{
+                "role": "tester", "agent_id": fmt.Sprintf("worker-%d", i),
+            })
+            if err != nil { errs <- err; return }
+            found <- out.Found
+        }(i, client)
+    }
+    wg.Wait()
+    close(found)
+    close(errs)
+    for err := range errs { t.Fatal(err) }
+    claims := 0
+    for ok := range found { if ok { claims++ } }
+    if claims != 1 { t.Fatalf("successful claims = %d, want exactly 1", claims) }
+}
+
+func TestLegacyDatabaseReceivesFencingMigration(t *testing.T) {
+    path := filepath.Join(t.TempDir(), "legacy.db")
+    db, err := sql.Open("sqlite", path)
+    if err != nil { t.Fatal(err) }
+    _, err = db.Exec(`
+        CREATE TABLE tasks (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+            session_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL,
+            target_role TEXT NOT NULL, payload TEXT NOT NULL, created_by TEXT NOT NULL,
+            claimed_by TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+            summary TEXT NOT NULL DEFAULT '', artifact_key TEXT NOT NULL DEFAULT '',
+            lease_expires TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL
+        );
+        CREATE TABLE artifacts (artifact_key TEXT PRIMARY KEY, content TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE agents (agent_id TEXT PRIMARY KEY, role TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', last_seen TEXT NOT NULL);
+    `)
+    if err != nil { t.Fatal(err) }
+    _ = db.Close()
+
+    store, err := NewBusStore(path, time.Minute)
+    if err != nil { t.Fatalf("open and migrate legacy database: %v", err) }
+    defer store.Close()
+
+    rows, err := store.db.Query(`PRAGMA table_info(tasks)`)
+    if err != nil { t.Fatal(err) }
+    defer rows.Close()
+    columns := map[string]bool{}
+    for rows.Next() {
+        var cid, notnull, pk int
+        var name, typ string
+        var dflt sql.NullString
+        if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil { t.Fatal(err) }
+        columns[name] = true
+    }
+    for _, required := range []string{"claim_generation", "attempt_count", "last_error"} {
+        if !columns[required] { t.Errorf("migration did not add %s", required) }
+    }
+}
