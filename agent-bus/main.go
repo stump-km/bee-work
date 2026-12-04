@@ -890,8 +890,9 @@ func buildServer(store *BusStore) *mcp.Server {
 		t.LastError = ""
 		t.UpdatedAt = nowStr
 
-		// Claiming is proof of life: refresh the claimer's presence row.
+		// Claiming is proof of life: refresh global and task-tenant presence.
 		_ = store.touchPresenceLocked(ctx, agentID, role, "", now)
+		_ = store.touchOwnerPresenceLocked(ctx, agentID, t.OwnerID, t.ClientID, role, "", now)
 
 		return nil, ClaimTaskOutput{
 			Found: true,
@@ -942,12 +943,13 @@ func buildServer(store *BusStore) *mcp.Server {
 			return nil, HeartbeatTaskOutput{}, fmt.Errorf("active task %q not owned by %q", taskID, agentID)
 		}
 
-		// A heartbeat renews presence as well as the lease.
+		// A heartbeat renews global presence and the task's tenant roster.
 		_ = store.touchPresenceLocked(ctx, agentID, "", "", now)
-
-		if err := store.db.QueryRowContext(ctx, `SELECT lease_expires FROM tasks WHERE id=?`, taskID).Scan(&leaseExp); err != nil {
+		var ownerID, clientID string
+		if err := store.db.QueryRowContext(ctx, `SELECT lease_expires, owner_id, client_id FROM tasks WHERE id=?`, taskID).Scan(&leaseExp, &ownerID, &clientID); err != nil {
 			return nil, HeartbeatTaskOutput{}, err
 		}
+		_ = store.touchOwnerPresenceLocked(ctx, agentID, ownerID, clientID, "", "", now)
 		return nil, HeartbeatTaskOutput{
 			TaskID:       taskID,
 			LeaseExpires: leaseExp,
@@ -1037,8 +1039,10 @@ func buildServer(store *BusStore) *mcp.Server {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,owner_id,client_id,session_id,claim_generation,reason_code,occurred_at,details) VALUES(?,?,?,?,?,?,?,?,?,?)`, taskID, status, agentID, ownerID, clientID, sessionID, generationToken, map[bool]string{true: "worker_reported_failure", false: "task_completed"}[in.Failed], nowStr, "task terminal transition"); err != nil { return nil, CompleteTaskOutput{}, err }
 		if _, err := tx.ExecContext(ctx, `INSERT INTO completion_receipts(idempotency_key,task_id,claim_generation,actor_id,status,artifact_key,created_at) VALUES(?,?,?,?,?,?,?)`, idempotencyKey, taskID, generationToken, agentID, status, artKey, nowStr); err != nil { return nil, CompleteTaskOutput{}, err }
 		if err := tx.Commit(); err != nil { return nil, CompleteTaskOutput{}, err }
-		// Completing a task is also proof of life.
-		_ = store.touchPresenceLocked(ctx, agentID, "", "", store.currentTime())
+		// Completing a task is also proof of life for its tenant roster.
+		now := store.currentTime()
+		_ = store.touchPresenceLocked(ctx, agentID, "", "", now)
+		_ = store.touchOwnerPresenceLocked(ctx, agentID, ownerID, clientID, "", "", now)
 
 		return nil, CompleteTaskOutput{
 			ID:          taskID,
@@ -1147,6 +1151,9 @@ func buildServer(store *BusStore) *mcp.Server {
 
 		now := store.currentTime()
 		if err := store.touchPresenceLocked(ctx, agentID, strings.TrimSpace(in.Role), strings.TrimSpace(in.Note), now); err != nil {
+			return nil, PingPresenceOutput{}, err
+		}
+		if err := store.touchOwnerPresenceLocked(ctx, agentID, in.OwnerID, in.ClientID, strings.TrimSpace(in.Role), strings.TrimSpace(in.Note), now); err != nil {
 			return nil, PingPresenceOutput{}, err
 		}
 
