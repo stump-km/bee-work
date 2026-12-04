@@ -83,6 +83,11 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 	);
 	CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, event_id);
 
+	CREATE TABLE IF NOT EXISTS schema_migrations (
+		version INTEGER PRIMARY KEY,
+		applied_at TEXT NOT NULL
+	);
+
 	CREATE TABLE IF NOT EXISTS completion_receipts (
 		idempotency_key TEXT PRIMARY KEY,
 		task_id TEXT NOT NULL,
@@ -156,6 +161,11 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		if !taskColumns[name] {
 			if _, err := db.Exec(ddl); err != nil { _ = db.Close(); return nil, fmt.Errorf("migrate tasks.%s: %w", name, err) }
 		}
+	}
+
+	if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?)`, formatUTC(time.Now().UTC())); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("record schema migration: %w", err)
 	}
 
 	return &BusStore{
@@ -761,7 +771,7 @@ func buildServer(store *BusStore) *mcp.Server {
 			_, err = tx.ExecContext(ctx, `INSERT INTO artifacts (artifact_key, content, updated_at) VALUES (?, ?, ?) ON CONFLICT(artifact_key) DO UPDATE SET content=excluded.content,updated_at=excluded.updated_at`, artKey, in.FullContent, nowStr)
 			if err != nil { return nil, CompleteTaskOutput{}, err }
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,claim_generation,occurred_at,details) VALUES(?,?,?,?,?,?)`, taskID, status, agentID, in.ClaimGeneration, nowStr, strings.TrimSpace(in.Summary)); err != nil { return nil, CompleteTaskOutput{}, err }
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,claim_generation,occurred_at,details) VALUES(?,?,?,?,?,?)`, taskID, status, agentID, in.ClaimGeneration, nowStr, "task terminal transition"); err != nil { return nil, CompleteTaskOutput{}, err }
 		if _, err := tx.ExecContext(ctx, `INSERT INTO completion_receipts(idempotency_key,task_id,claim_generation,actor_id,status,artifact_key,created_at) VALUES(?,?,?,?,?,?,?)`, idempotencyKey, taskID, in.ClaimGeneration, agentID, status, artKey, nowStr); err != nil { return nil, CompleteTaskOutput{}, err }
 		if err := tx.Commit(); err != nil { return nil, CompleteTaskOutput{}, err }
 		// Completing a task is also proof of life.
