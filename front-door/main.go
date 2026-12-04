@@ -1900,6 +1900,8 @@ func gatectlAdd(args []string) error {
 	fs := flag.NewFlagSet("gatectl add", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	role := fs.String("role", "", "client role, e.g. commander")
+	ownerID := fs.String("owner-id", "", "stable human Owner ID for owner-facing clients")
+	agentID := fs.String("agent-id", "", "stable Agent ID for worker clients")
 	tools := fs.String("tools", "", "comma-separated allowed tools")
 	resources := fs.String("resources", "", "comma-separated allowed resources")
 	registryPath := fs.String("registry", defaultRegistryPath(), "registry JSON path")
@@ -1913,8 +1915,14 @@ func gatectlAdd(args []string) error {
 	}
 	token := hex.EncodeToString(raw)
 	enabled := true
+	resolvedOwnerID := strings.TrimSpace(*ownerID)
+	if resolvedOwnerID == "" && strings.EqualFold(strings.TrimSpace(*role), "commander") { resolvedOwnerID = name }
+	resolvedAgentID := strings.TrimSpace(*agentID)
+	if resolvedAgentID == "" && strings.TrimSpace(*role) != "" && !strings.EqualFold(strings.TrimSpace(*role), "commander") { resolvedAgentID = name }
 	client := Client{
 		Name:             name,
+		OwnerID:          resolvedOwnerID,
+		AgentID:          resolvedAgentID,
 		TokenHash:        hashToken(token),
 		Role:             *role,
 		AllowedTools:     splitList(*tools),
@@ -1966,6 +1974,7 @@ func gatectlPathSecret(args []string) error {
 	fs := flag.NewFlagSet("gatectl path-secret", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	role := fs.String("role", "commander", "client role, e.g. commander")
+	ownerID := fs.String("owner-id", "", "stable human Owner ID for this owner-facing client")
 	tools := fs.String("tools", "", "comma-separated allowed tools")
 	resources := fs.String("resources", "", "comma-separated allowed resources")
 	registryPath := fs.String("registry", defaultRegistryPath(), "registry JSON path")
@@ -1987,8 +1996,11 @@ func gatectlPathSecret(args []string) error {
 	}
 	secret := base64.RawURLEncoding.EncodeToString(raw)
 	enabled := true
+	resolvedOwnerID := strings.TrimSpace(*ownerID)
+	if resolvedOwnerID == "" && strings.EqualFold(strings.TrimSpace(*role), "commander") { resolvedOwnerID = name }
 	client := Client{
 		Name:             name,
+		OwnerID:          resolvedOwnerID,
 		PathSecretHash:   hashToken(secret),
 		Role:             *role,
 		AllowedTools:     splitList(*tools),
