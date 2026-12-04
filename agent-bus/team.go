@@ -764,3 +764,20 @@ func (s *BusStore) teamResult(ctx context.Context, ownerID,clientID,sessionID,re
 }
 
 func requestTrim(value string) string { return strings.TrimSpace(value) }
+
+func (s *BusStore) lookupTeamRequestByIdempotency(ctx context.Context, ownerID,clientID,sessionID,key,requestHash string) (TeamCommandOutput,bool,error) {
+	key=strings.TrimSpace(key)
+	if key=="" { return TeamCommandOutput{},false,nil }
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var id,storedHash string
+	err:=s.db.QueryRowContext(ctx,`SELECT id,request_hash FROM team_requests WHERE owner_id=? AND client_id=? AND session_id=? AND idempotency_key=?`,ownerID,clientID,sessionID,key).Scan(&id,&storedHash)
+	if errors.Is(err,sql.ErrNoRows){return TeamCommandOutput{},false,nil}
+	if err!=nil{return TeamCommandOutput{},false,err}
+	if storedHash!=requestHash{return TeamCommandOutput{},false,errors.New("idempotency key was already used for a different request")}
+	tx,err:=s.db.BeginTx(ctx,nil);if err!=nil{return TeamCommandOutput{},false,err}
+	defer func(){_ = tx.Rollback()}()
+	parent,deliveries,err:=loadTeamRequestForCommandTx(ctx,tx,id)
+	if err!=nil{return TeamCommandOutput{},false,err}
+	return TeamCommandOutput{Request:parent,Deliveries:deliveries,NextStep:"Call team_status with this request_id to inspect participant progress."},true,nil
+}
