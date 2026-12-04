@@ -30,8 +30,11 @@ type Task struct {
 	Status       string `json:"status"` // pending | in_progress | completed | failed
 	Summary      string `json:"summary,omitempty"`
 	ArtifactKey  string `json:"artifact_key,omitempty"`
-	LeaseExpires string `json:"lease_expires,omitempty"`
-	UpdatedAt    string `json:"updated_at"`
+	LeaseExpires    string `json:"lease_expires,omitempty"`
+	ClaimGeneration int64  `json:"claim_generation"`
+	AttemptCount    int64  `json:"attempt_count"`
+	LastError       string `json:"last_error,omitempty"`
+	UpdatedAt       string `json:"updated_at"`
 }
 
 type BusStore struct {
@@ -63,8 +66,22 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		summary TEXT NOT NULL DEFAULT '',
 		artifact_key TEXT NOT NULL DEFAULT '',
 		lease_expires TEXT NOT NULL DEFAULT '',
+		claim_generation INTEGER NOT NULL DEFAULT 0,
+		attempt_count INTEGER NOT NULL DEFAULT 0,
+		last_error TEXT NOT NULL DEFAULT '',
 		updated_at TEXT NOT NULL
 	);
+
+	CREATE TABLE IF NOT EXISTS task_events (
+		event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+		task_id TEXT NOT NULL,
+		event_type TEXT NOT NULL,
+		actor_id TEXT NOT NULL DEFAULT '',
+		claim_generation INTEGER NOT NULL DEFAULT 0,
+		occurred_at TEXT NOT NULL,
+		details TEXT NOT NULL DEFAULT ''
+	);
+	CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, event_id);
 
 	CREATE TABLE IF NOT EXISTS artifacts (
 		artifact_key TEXT PRIMARY KEY,
