@@ -977,10 +977,26 @@ func (s *OAuthStore) Refresh(clientID, clientSecret, refreshToken string) (acces
 			break
 		}
 	}
-	if old == nil || old.Revoked || time.Now().After(old.RefreshExpiresAt) {
+	if old == nil || old.OAuthClientID != clientID || old.BoundClient != client.BoundClient {
 		return "", "", TokenRecord{}, errors.New("invalid_grant")
 	}
-	if old.OAuthClientID != clientID || old.BoundClient != client.BoundClient {
+	if old.Revoked {
+		// Reuse of a rotated refresh token indicates possible compromise.
+		// Revoke every remaining token in the family, not just the presented
+		// record, so a stolen successor token cannot continue to work.
+		before := cloneOAuthData(s.data)
+		for i := range s.data.Tokens {
+			if s.data.Tokens[i].Family == old.Family {
+				s.data.Tokens[i].Revoked = true
+			}
+		}
+		if err := s.saveLocked(); err != nil {
+			s.data = before
+			return "", "", TokenRecord{}, err
+		}
+		return "", "", TokenRecord{}, errors.New("invalid_grant")
+	}
+	if time.Now().After(old.RefreshExpiresAt) {
 		return "", "", TokenRecord{}, errors.New("invalid_grant")
 	}
 	before := cloneOAuthData(s.data)
