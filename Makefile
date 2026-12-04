@@ -1,7 +1,7 @@
 GO_MODULES := agent-bus front-door chat-gateway
 PYTHON := python3
 
-.PHONY: fmt fmt-check test vet build check python-check install-python
+.PHONY: fmt fmt-check test vet build check python-check install-python dev-up dev-down
 
 fmt:
 	@set -eu; for dir in $(GO_MODULES); do (cd $$dir && gofmt -w *.go); done
@@ -27,3 +27,9 @@ install-python:
 	$(PYTHON) -m pip install -r deepseek-worker/requirements.txt
 
 check: test vet build python-check
+
+dev-up:
+	bash scripts/dev-up.sh
+
+dev-down:
+	bash scripts/dev-down.sh
