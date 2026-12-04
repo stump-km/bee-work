@@ -7,6 +7,7 @@
 ## Verified controls
 
 - **Credential separation:** only Front Door receives the internal Bus bearer token. Workers and Chat Gateway connect through Front Door using distinct registry-issued credentials. The local stack follows the same topology.
+- **Signed actor context:** every Front Door → Bus HTTP exchange carries an HMAC envelope binding Client/Agent/Owner/Role, method, request URI, timestamp, nonce, and full request-body hash. Bus verifies the signature and body hash before MCP dispatch, enforces a 60-second timestamp window, and rejects nonce replay. Unsigned and tampered requests are rejected.
 - **Worker identity:** Front Door binds Worker role and Agent ID from the registry and overwrites caller-supplied values. Worker allowlists expose only task execution and presence tools.
 - **Chat Gateway scope:** its dedicated service identity receives an owner-scoped task feed. Artifact reads require the browser Session ID and are forwarded as session-only reads. Ordinary owner clients cannot invoke the internal Chat Gateway feed.
 - **Owner isolation:** Owner ID takes precedence over a shared Client ID in tenant state and roster filtering. Cross-owner artifact/state tests cover the boundary.
@@ -24,10 +25,10 @@
 
 ## Residual risks and explicit trust assumptions
 
-- **No signed per-request actor envelope:** Bus authenticates the Front Door process with its internal bearer token; it does not independently validate a cryptographic actor claim on every tool call. This is acceptable only while Bus remains private to Front Door and the token is not distributed. Any design that exposes Bus to additional services or networks must add signed, time-bounded actor claims and Bus-side verification first.
+- **HMAC key derivation:** the actor-signing key is domain-separated and derived from the internal Bus bearer token rather than stored as a second secret. A process that obtains the Bus token can therefore forge actor envelopes. Keep that token exclusively in Bus and Front Door service environments; never distribute it to Workers, Chat Gateway, or other services.
 - **Audit tamper evidence:** audit events are structured and appended by the application, but the local file is not a WORM store or hash-chained ledger. A host administrator with filesystem access can alter it. Deployments requiring forensic-grade immutability need external append-only log shipping or tamper-evident storage.
 - **Production unit files:** this repository does not contain the private production systemd/service definitions. The deployment requirements above therefore need operator verification before declaring production deployment acceptance.
 
 ## Acceptance decision
 
-P2 source-code controls are complete. Production deployment acceptance is **not** inferred from CI or the local-stack smoke test; it remains open until the production service environment and network boundary are checked against the deployment requirements.
+P2 source-code controls and the local-stack topology are complete. CI verifies the signed Gate → Bus boundary and the end-to-end local stack. Production deployment acceptance remains conditional: if a separate production deployment is introduced, its service environments and network boundary must be checked against the deployment requirements.
