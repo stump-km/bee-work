@@ -560,6 +560,7 @@ func (s *BusStore) snapshotForIdentityLocked(ctx context.Context, ownerID, clien
     if ownerID == "" && clientID == "" {
         return BusStateSnapshot{}, errors.New("owner_id or client_id is required")
     }
+    if ownerID == "*" { return s.snapshotLocked(ctx) }
     snap, err := s.snapshotLocked(ctx)
     if err != nil { return BusStateSnapshot{}, err }
     filtered := make([]SlimTask, 0)
@@ -916,8 +917,8 @@ func buildServer(store *BusStore) *mcp.Server {
 		err := store.db.QueryRowContext(ctx, `
 			SELECT content, updated_at FROM artifacts
 			WHERE artifact_key = ?
-			  AND ((? != '' AND owner_id = ?) OR (? != '' AND session_id = ?))
-		`, key, ownerID, ownerID, sessionID, sessionID).Scan(&content, &updatedAt)
+			  AND ((? = '*') OR (? != '' AND owner_id = ?) OR (? != '' AND session_id = ?))
+		`, key, ownerID, ownerID, ownerID, sessionID, sessionID).Scan(&content, &updatedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, GetArtifactOutput{
 				Found:       false,
