@@ -69,6 +69,15 @@ func TestAuthenticatedFrontDoorRequestReachesBusWithRegistryIdentity(t *testing.
 	if _, ok := gate.resolveClient(oauthAccess); !ok {
 		t.Fatal("Gate could not resolve the OAuth access token to its registry identity")
 	}
+	if _, ok := registry.Lookup("owner-token"); !ok {
+		t.Fatal("static commander token disappeared from registry")
+	}
+	if _, ok := registry.Lookup("worker-token"); !ok {
+		t.Fatal("static Worker token disappeared from registry")
+	}
+	if _, ok := gate.resolveClient("worker-token"); !ok {
+		t.Fatal("Gate could not resolve the static Worker token")
+	}
 	gateHandler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		client, ok := clientFromContext(r.Context())
 		if !ok { return gate.buildServer(Client{}) }
