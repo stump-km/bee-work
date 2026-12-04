@@ -116,19 +116,18 @@ Suggested first benchmark matrix:
 A result such as “100x faster” must identify exactly which row improved. It must not be generalized to end-to-end task completion, which is often dominated by external model latency.
 
 
-### First measured result — tenant snapshot
+### Measured result — tenant snapshot
 
-The first same-runner comparison (GitHub Actions run `47360423917`, Go 1.26.0, Ubuntu 26.04, AMD EPYC 7763; 10,000 tasks, 100 target-tenant tasks, one artifact per task) produced these medians across five repetitions:
+Two same-runner comparisons were collected on GitHub Actions (Go 1.26.0, Ubuntu 26.04, AMD EPYC 7763; 10,000 tasks, 100 target-tenant tasks, one artifact per task). Both compared the pre-optimization baseline `9988d00` with the SQL-scoped implementation using the same benchmark source and dataset generation.
 
-| Metric | Pre-optimization baseline | SQL-scoped implementation |
-|---|---:|---:|
-| Snapshot latency | 207,701,364 ns/op | 1,811,357 ns/op |
-| Allocated bytes | 26,993,552 B/op | 156,744 B/op |
-| Allocations | 570,170 allocs/op | 4,100 allocs/op |
+| Run | Baseline median | Optimized median | Measured speedup |
+|---|---:|---:|---:|
+| `47360423917` | 207,701,364 ns/op | 1,811,357 ns/op | 114.7x |
+| `47360746397` | 138,954,298 ns/op | 1,773,989 ns/op | 78.3x |
 
-This workload measured **114.7x lower snapshot latency**, 172.2x fewer allocated bytes, and 139.1x fewer allocations. Both benchmark binaries reported PASS. The workflow's initial result-parsing step failed because it selected the allocation column instead of the `ns/op` column; the raw benchmark samples above are valid, and PR #38 corrects the parser so subsequent runs report the speedup automatically.
+The second run also measured 26,993,493 B/op and 570,170 allocations/op on the baseline, versus 156,744 B/op and 4,100 allocations/op after optimization: approximately 172.2x fewer allocated bytes and 139.1x fewer allocations. The second run's benchmark job and the full CI suite passed. The first run's raw benchmarks passed, but its summary step initially failed because the parser selected the allocation column rather than the `ns/op` column; PR #38 corrected that parser.
 
-This is a measured result for this specific tenant-snapshot workload, not a 100x claim for the whole application or end-to-end task completion.
+The observed latency improvement is therefore **78.3x–114.7x for this specific tenant-snapshot workload**. It is not a 100x guarantee across machines, tenant distributions, or end-to-end task completion. The variance in the baseline demonstrates why the project reports paired measurements on the same runner and avoids generalizing a microbenchmark.
 
 ## Code-size reduction policy
 
