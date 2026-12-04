@@ -2,6 +2,12 @@ package main
 
 import (
 	"context"
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+	"strconv"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
@@ -1235,6 +1241,84 @@ func bearerAuthMiddleware(token string, next http.Handler) http.Handler {
 	})
 }
 
+type busActorClaims struct {
+	ClientID string `json:"client_id"`
+	AgentID string `json:"agent_id"`
+	OwnerID string `json:"owner_id"`
+	Role string `json:"role"`
+	Method string `json:"method"`
+	RequestURI string `json:"request_uri"`
+	Timestamp string `json:"timestamp"`
+	Nonce string `json:"nonce"`
+	BodySHA256 string `json:"body_sha256"`
+}
+
+type busActorContextKey struct{}
+
+func actorSigningKey(busToken string) []byte {
+	sum:=sha256.Sum256([]byte("bee-work:gate-bus-actor:v1:"+busToken))
+	return sum[:]
+}
+
+func actorFromContext(ctx context.Context)(busActorClaims,bool){
+	actor,ok:=ctx.Value(busActorContextKey{}).(busActorClaims)
+	return actor,ok
+}
+
+// signedActorAuthMiddleware accepts only requests signed by the trusted Gate
+// process. The signature covers the complete JSON-RPC body and routing data.
+func signedActorAuthMiddleware(busToken string,next http.Handler) http.Handler {
+	key:=actorSigningKey(busToken)
+	var mu sync.Mutex
+	seen:=map[string]int64{}
+	return http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+		body,err:=io.ReadAll(io.LimitReader(r.Body,8<<20))
+		if err!=nil||len(body)>=8<<20 { http.Error(w,"invalid actor request body",http.StatusBadRequest);return }
+		if r.Body!=nil { _=r.Body.Close() }
+		r.Body=io.NopCloser(bytes.NewReader(body))
+		r.ContentLength=int64(len(body))
+		bodyHash:=sha256.Sum256(body)
+		claims:=busActorClaims{
+			ClientID:r.Header.Get("X-Bee-Actor-Client-ID"),
+			AgentID:r.Header.Get("X-Bee-Actor-Agent-ID"),
+			OwnerID:r.Header.Get("X-Bee-Actor-Owner-ID"),
+			Role:r.Header.Get("X-Bee-Actor-Role"),
+			Method:r.Method,RequestURI:r.URL.RequestURI(),
+			Timestamp:r.Header.Get("X-Bee-Actor-Timestamp"),
+			Nonce:r.Header.Get("X-Bee-Actor-Nonce"),
+			BodySHA256:r.Header.Get("X-Bee-Actor-Body-SHA256"),
+		}
+		if strings.TrimSpace(claims.ClientID)==""||strings.TrimSpace(claims.Role)==""||len(claims.Nonce)<16 {
+			http.Error(w,"missing trusted actor context",http.StatusUnauthorized);return
+		}
+		stamp,err:=strconv.ParseInt(claims.Timestamp,10,64)
+		now:=time.Now().Unix()
+		if err!=nil||stamp<now-60||stamp>now+60 {
+			http.Error(w,"expired actor context",http.StatusUnauthorized);return
+		}
+		if claims.BodySHA256!=hex.EncodeToString(bodyHash[:]) {
+			http.Error(w,"actor body hash mismatch",http.StatusUnauthorized);return
+		}
+		payload,_:=json.Marshal(claims)
+		mac:=hmac.New(sha256.New,key)
+		_,_=mac.Write(payload)
+		supplied,err:=hex.DecodeString(r.Header.Get("X-Bee-Actor-Signature"))
+		if err!=nil||!hmac.Equal(supplied,mac.Sum(nil)) {
+			http.Error(w,"invalid actor signature",http.StatusUnauthorized);return
+		}
+		mu.Lock()
+		for nonce,seenAt:=range seen { if seenAt<now-120 { delete(seen,nonce) } }
+		if _,exists:=seen[claims.Nonce];exists {
+			mu.Unlock()
+			http.Error(w,"replayed actor request",http.StatusUnauthorized);return
+		}
+		seen[claims.Nonce]=now
+		mu.Unlock()
+		ctx:=context.WithValue(r.Context(),busActorContextKey{},claims)
+		next.ServeHTTP(w,r.WithContext(ctx))
+	})
+}
+
 func main() {
 	httpAddr := flag.String("http", "", "若指定监听地址（如 :8080），则以 Streamable HTTP 启动；留空则使用 stdio")
 	dbPath := flag.String("db", "./agent_bus.db", "SQLite 数据库文件路径")
@@ -1261,7 +1345,7 @@ func main() {
 		}, nil)
 
 		mux := http.NewServeMux()
-		mux.Handle("/mcp", bearerAuthMiddleware(*authToken, mcpHandler))
+		mux.Handle("/mcp", bearerAuthMiddleware(*authToken, signedActorAuthMiddleware(*authToken, mcpHandler)))
 
 		srv := &http.Server{
 			Addr:              *httpAddr,
