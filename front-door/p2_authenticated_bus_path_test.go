@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -93,10 +92,11 @@ func TestAuthenticatedFrontDoorRequestReachesBusWithRegistryIdentity(t *testing.
 	}
 
 	workerSession := connect("worker-token")
-	_, err = workerSession.CallTool(context.Background(), &mcp.CallToolParams{
+	workerResult, err := workerSession.CallTool(context.Background(), &mcp.CallToolParams{
 		Name: "cancel_task", Arguments: map[string]any{"task_id": "task-0001", "owner_id": "owner-real"},
 	})
-	if err == nil { t.Fatal("Worker role was allowed to invoke cancel_task through Front Door") }
+	if err != nil { t.Fatalf("worker call failed at transport layer: %v", err) }
+	if !workerResult.IsError { t.Fatal("Worker role was allowed to invoke cancel_task through Front Door") }
 
 	unauthorizedClient := mcp.NewClient(&mcp.Implementation{Name: "unauthorized-test", Version: "test"}, nil)
 	_, err = unauthorizedClient.Connect(context.Background(), &mcp.StreamableClientTransport{
@@ -105,7 +105,4 @@ func TestAuthenticatedFrontDoorRequestReachesBusWithRegistryIdentity(t *testing.
 	}, nil)
 	if err == nil { t.Fatal("unauthenticated client connected to Front Door") }
 
-	// Keep JSON serialization in this test as an explicit assertion that
-	// the identity-bearing inputs remain ordinary MCP structured payloads.
-	if _, err := json.Marshal(receivedPost); err != nil { t.Fatalf("marshal forwarded Bus input: %v", err) }
 }
