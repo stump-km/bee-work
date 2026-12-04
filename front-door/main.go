@@ -354,6 +354,77 @@ type ChatStateOutput struct {
 	Tasks []Task `json:"tasks"`
 }
 
+type TeamParticipant struct {
+	AgentID string `json:"agent_id"`
+	Role    string `json:"role"`
+}
+
+type TeamRequestRecord struct {
+	ID               string            `json:"id"`
+	OwnerID          string            `json:"owner_id"`
+	ClientID         string            `json:"client_id"`
+	SessionID        string            `json:"session_id"`
+	Instruction      string            `json:"instruction"`
+	DispatchMode     string            `json:"dispatch_mode"`
+	AudienceSnapshot []TeamParticipant `json:"audience_snapshot"`
+	CoordinatorID    string            `json:"coordinator_id,omitempty"`
+	ResponsePolicy   string            `json:"response_policy"`
+	Status           string            `json:"status"`
+	CreatedBy        string            `json:"created_by"`
+	CreatedAt        string            `json:"created_at"`
+	UpdatedAt        string            `json:"updated_at"`
+}
+
+type TeamDeliveryRecord struct {
+	ID              string `json:"id"`
+	ParentRequestID string `json:"parent_request_id"`
+	ParticipantID   string `json:"participant_id"`
+	RoleSnapshot    string `json:"role_snapshot"`
+	ChildTaskID     string `json:"child_task_id"`
+	State           string `json:"state"`
+	ResultRef       string `json:"result_ref,omitempty"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
+}
+
+type TeamCommandInput struct {
+	OwnerID           string   `json:"owner_id,omitempty"`
+	ClientID          string   `json:"client_id,omitempty"`
+	SessionID         string   `json:"session_id,omitempty"`
+	Instruction       string   `json:"instruction"`
+	DispatchMode      string   `json:"dispatch_mode"`
+	RecipientAgentIDs []string `json:"recipient_agent_ids,omitempty"`
+	TargetRoles       []string `json:"target_roles,omitempty"`
+	IncludeOffline    bool     `json:"include_offline,omitempty"`
+	CoordinatorID     string   `json:"coordinator_id,omitempty"`
+	ResponsePolicy    string   `json:"response_policy,omitempty"`
+}
+
+type TeamCommandOutput struct {
+	Request    TeamRequestRecord    `json:"request"`
+	Deliveries []TeamDeliveryRecord `json:"deliveries"`
+}
+
+type TeamStatusInput struct {
+	OwnerID   string `json:"owner_id,omitempty"`
+	ClientID  string `json:"client_id,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
+}
+
+type TeamDeliveryStatus struct {
+	Delivery   TeamDeliveryRecord `json:"delivery"`
+	TaskStatus string             `json:"task_status"`
+	Summary    string             `json:"summary,omitempty"`
+	ArtifactKey string            `json:"artifact_key,omitempty"`
+}
+
+type TeamStatusOutput struct {
+	Roster     []AgentPresence      `json:"roster"`
+	Request    *TeamRequestRecord   `json:"request,omitempty"`
+	Deliveries []TeamDeliveryStatus `json:"deliveries"`
+}
+
 /* ================= Client registry ================= */
 
 type Client struct {
@@ -2189,6 +2260,34 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			return nil, out, nil
 		})
 	}
+	// Owner-only Team Orchestrator surface. The browser/session scope is
+	// bound to the authenticated registry Client, never accepted from tool args.
+	if c.allowsTool("team_command") && strings.EqualFold(strings.TrimSpace(c.Role), "commander") && strings.TrimSpace(c.OwnerID) != "" {
+		mcp.AddTool(server, &mcp.Tool{
+			Name: "team_command",
+			Description: "向指定参与者、角色受众或当前 Owner 的全部符合条件参与者派发独立任务",
+		}, func(ctx context.Context, req *mcp.CallToolRequest, in TeamCommandInput) (*mcp.CallToolResult, TeamCommandOutput, error) {
+			in.OwnerID = strings.TrimSpace(c.OwnerID)
+			in.ClientID = clientIDForClient(c)
+			in.SessionID = "mcp-client:" + in.ClientID
+			out, err := forwardAs[TeamCommandInput, TeamCommandOutput](ctx, b, c, "team_command", in)
+			return nil, out, err
+		})
+	}
+	if c.allowsTool("team_status") && strings.EqualFold(strings.TrimSpace(c.Role), "commander") && strings.TrimSpace(c.OwnerID) != "" {
+		mcp.AddTool(server, &mcp.Tool{
+			Name: "team_status",
+			Description: "查看当前 Owner 的参与者 roster；传入 request_id 可查看该团队请求的逐人 delivery 状态",
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		}, func(ctx context.Context, req *mcp.CallToolRequest, in TeamStatusInput) (*mcp.CallToolResult, TeamStatusOutput, error) {
+			in.OwnerID = strings.TrimSpace(c.OwnerID)
+			in.ClientID = clientIDForClient(c)
+			in.SessionID = "mcp-client:" + in.ClientID
+			out, err := forwardAs[TeamStatusInput, TeamStatusOutput](ctx, b, c, "team_status", in)
+			return nil, out, err
+		})
+	}
+
 	if c.allowsResource("bus://state") && strings.EqualFold(strings.TrimSpace(c.Role), "admin") {
 		server.AddResource(&mcp.Resource{
 			URI:         "bus://state",
