@@ -47,7 +47,7 @@ func TestFrontDoorTeamToolsBindOwnerClientAndSession(t *testing.T) {
 		"owner_id":"spoof-owner","client_id":"spoof-client","session_id":"spoof-session",
 		"instruction":"broadcast independently","dispatch_mode":"broadcast",
 	}})
-	if err!=nil || command.IsError { t.Fatalf("owner team_command failed: err=%v content=%#v result=%#v",err,command.Content,command) }
+	if err!=nil || command.IsError { t.Fatalf("owner team_command failed: err=%v content=%#v result=%#v",err,resultText(command),command) }
 	if receivedCommand.OwnerID!="owner-a" || receivedCommand.ClientID!="owner-client" || receivedCommand.SessionID!="mcp-client:owner-client" {
 		t.Fatalf("Gate forwarded caller-controlled team identity: %+v",receivedCommand)
 	}
