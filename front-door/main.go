@@ -230,6 +230,16 @@ type CompleteTaskOutput struct {
 	ArtifactKey string `json:"artifact_key,omitempty"`
 }
 
+type CancelTaskInput struct {
+	TaskID  string `json:"task_id" jsonschema:"要取消的任务 ID"`
+	OwnerID string `json:"owner_id,omitempty"`
+}
+
+type CancelTaskOutput struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+}
+
 type GetArtifactInput struct {
 	ArtifactKey string `json:"artifact_key" jsonschema:"要读取的共享产物键名"`
 	OwnerID     string `json:"owner_id,omitempty" jsonschema:"由 Front Door 注入的可信 Owner 标识"`
@@ -1839,6 +1849,22 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in CompleteTaskInput) (*mcp.CallToolResult, CompleteTaskOutput, error) {
 			in.AgentID = agentIDForClient(c)
 			out, err := forward[CompleteTaskInput, CompleteTaskOutput](ctx, b, "complete_task", in)
+			return nil, out, err
+		})
+	}
+	if c.allowsTool("cancel_task") {
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        "cancel_task",
+			Description: "取消由当前 Owner 派发的 pending 或 in_progress 任务；终态任务不可取消",
+		}, func(ctx context.Context, req *mcp.CallToolRequest, in CancelTaskInput) (*mcp.CallToolResult, CancelTaskOutput, error) {
+			role := strings.ToLower(strings.TrimSpace(c.Role))
+			if role != "commander" && role != "admin" {
+				return nil, CancelTaskOutput{}, errors.New("only commander/admin clients may cancel tasks")
+			}
+			ownerID := ownerIDForClient(c)
+			if ownerID == "" { return nil, CancelTaskOutput{}, errors.New("this client has no bound Owner ID") }
+			in.OwnerID = ownerID
+			out, err := forward[CancelTaskInput, CancelTaskOutput](ctx, b, "cancel_task", in)
 			return nil, out, err
 		})
 	}
