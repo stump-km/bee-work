@@ -164,6 +164,15 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		audience_snapshot TEXT NOT NULL,
 		coordinator_id TEXT NOT NULL DEFAULT '',
 		response_policy TEXT NOT NULL DEFAULT '{}',
+		idempotency_key TEXT NOT NULL DEFAULT '',
+		request_hash TEXT NOT NULL DEFAULT '',
+		wake_timeout_seconds INTEGER NOT NULL DEFAULT 0,
+		claim_timeout_seconds INTEGER NOT NULL DEFAULT 0,
+		run_timeout_seconds INTEGER NOT NULL DEFAULT 0,
+		deadline_at TEXT NOT NULL DEFAULT '',
+		success_policy TEXT NOT NULL DEFAULT 'all',
+		quorum INTEGER NOT NULL DEFAULT 0,
+		require_synthesis INTEGER NOT NULL DEFAULT 0,
 		status TEXT NOT NULL,
 		created_by TEXT NOT NULL,
 		created_at TEXT NOT NULL,
@@ -180,6 +189,16 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		child_task_id TEXT NOT NULL UNIQUE,
 		state TEXT NOT NULL,
 		result_ref TEXT NOT NULL DEFAULT '',
+		wake_requested_at TEXT NOT NULL DEFAULT '',
+		wake_deadline_at TEXT NOT NULL DEFAULT '',
+		woken_at TEXT NOT NULL DEFAULT '',
+		claim_deadline_at TEXT NOT NULL DEFAULT '',
+		claimed_at TEXT NOT NULL DEFAULT '',
+		run_deadline_at TEXT NOT NULL DEFAULT '',
+		started_at TEXT NOT NULL DEFAULT '',
+		completed_at TEXT NOT NULL DEFAULT '',
+		failure_stage TEXT NOT NULL DEFAULT '',
+		last_error TEXT NOT NULL DEFAULT '',
 		created_at TEXT NOT NULL,
 		updated_at TEXT NOT NULL,
 		UNIQUE(parent_request_id, participant_id)
@@ -288,13 +307,39 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		}
 	}
 
+	if err := ensureSQLiteColumns(db, "team_requests", map[string]string{
+		"idempotency_key": `ALTER TABLE team_requests ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''`,
+		"request_hash": `ALTER TABLE team_requests ADD COLUMN request_hash TEXT NOT NULL DEFAULT ''`,
+		"wake_timeout_seconds": `ALTER TABLE team_requests ADD COLUMN wake_timeout_seconds INTEGER NOT NULL DEFAULT 0`,
+		"claim_timeout_seconds": `ALTER TABLE team_requests ADD COLUMN claim_timeout_seconds INTEGER NOT NULL DEFAULT 0`,
+		"run_timeout_seconds": `ALTER TABLE team_requests ADD COLUMN run_timeout_seconds INTEGER NOT NULL DEFAULT 0`,
+		"deadline_at": `ALTER TABLE team_requests ADD COLUMN deadline_at TEXT NOT NULL DEFAULT ''`,
+		"success_policy": `ALTER TABLE team_requests ADD COLUMN success_policy TEXT NOT NULL DEFAULT 'all'`,
+		"quorum": `ALTER TABLE team_requests ADD COLUMN quorum INTEGER NOT NULL DEFAULT 0`,
+		"require_synthesis": `ALTER TABLE team_requests ADD COLUMN require_synthesis INTEGER NOT NULL DEFAULT 0`,
+	}); err != nil { _ = db.Close(); return nil, fmt.Errorf("migrate team_requests: %w", err) }
+	if err := ensureSQLiteColumns(db, "team_deliveries", map[string]string{
+		"wake_requested_at": `ALTER TABLE team_deliveries ADD COLUMN wake_requested_at TEXT NOT NULL DEFAULT ''`,
+		"wake_deadline_at": `ALTER TABLE team_deliveries ADD COLUMN wake_deadline_at TEXT NOT NULL DEFAULT ''`,
+		"woken_at": `ALTER TABLE team_deliveries ADD COLUMN woken_at TEXT NOT NULL DEFAULT ''`,
+		"claim_deadline_at": `ALTER TABLE team_deliveries ADD COLUMN claim_deadline_at TEXT NOT NULL DEFAULT ''`,
+		"claimed_at": `ALTER TABLE team_deliveries ADD COLUMN claimed_at TEXT NOT NULL DEFAULT ''`,
+		"run_deadline_at": `ALTER TABLE team_deliveries ADD COLUMN run_deadline_at TEXT NOT NULL DEFAULT ''`,
+		"started_at": `ALTER TABLE team_deliveries ADD COLUMN started_at TEXT NOT NULL DEFAULT ''`,
+		"completed_at": `ALTER TABLE team_deliveries ADD COLUMN completed_at TEXT NOT NULL DEFAULT ''`,
+		"failure_stage": `ALTER TABLE team_deliveries ADD COLUMN failure_stage TEXT NOT NULL DEFAULT ''`,
+		"last_error": `ALTER TABLE team_deliveries ADD COLUMN last_error TEXT NOT NULL DEFAULT ''`,
+	}); err != nil { _ = db.Close(); return nil, fmt.Errorf("migrate team_deliveries: %w", err) }
+	if _, err := db.Exec(`UPDATE tasks SET artifact_key='team/' || parent_request_id || '/' || delivery_id WHERE parent_request_id!='' AND artifact_key=''`); err != nil { _ = db.Close(); return nil, err }
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_team_requests_idempotency ON team_requests(owner_id, client_id, session_id, idempotency_key) WHERE idempotency_key!=''`); err != nil { _ = db.Close(); return nil, err }
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_team_deliveries_wake ON team_deliveries(participant_id, state, wake_deadline_at)`); err != nil { _ = db.Close(); return nil, err }
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_task_events_owner ON task_events(owner_id, event_id)`); err != nil { _ = db.Close(); return nil, err }
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_recipient_claim ON tasks(status, routing_kind, recipient_agent_id, target_role, seq)`); err != nil { _ = db.Close(); return nil, err }
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_parent_delivery ON tasks(parent_request_id, delivery_id)`); err != nil { _ = db.Close(); return nil, err }
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_owner_seq ON tasks(owner_id, seq)`); err != nil { _ = db.Close(); return nil, err }
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_client_seq ON tasks(client_id, seq)`); err != nil { _ = db.Close(); return nil, err }
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_artifacts_task_key ON artifacts(task_id, artifact_key)`); err != nil { _ = db.Close(); return nil, err }
-	if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?), (2, ?), (3, ?), (4, ?)`, formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC())); err != nil {
+	if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?), (2, ?), (3, ?), (4, ?), (5, ?)`, formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC())); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("record schema migration: %w", err)
 	}
@@ -309,6 +354,27 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		presenceTTL: 2 * time.Minute,
 		now:         time.Now,
 	}, nil
+}
+
+
+func ensureSQLiteColumns(db *sql.DB, table string, additions map[string]string) error {
+	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil { return err }
+	columns := map[string]bool{}
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid,&name,&ctype,&notnull,&dflt,&pk); err != nil { _ = rows.Close(); return err }
+		columns[name] = true
+	}
+	if err := rows.Err(); err != nil { _ = rows.Close(); return err }
+	_ = rows.Close()
+	for name, ddl := range additions {
+		if columns[name] { continue }
+		if _, err := db.Exec(ddl); err != nil { return fmt.Errorf("add %s.%s: %w",table,name,err) }
+	}
+	return nil
 }
 
 func (s *BusStore) Close() error {
