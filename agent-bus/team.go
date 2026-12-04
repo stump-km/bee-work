@@ -681,3 +681,86 @@ func refreshTeamRequestStatusTx(ctx context.Context, tx *sql.Tx, parentID, nowSt
 	_,err:=tx.ExecContext(ctx,`UPDATE team_requests SET status=?,updated_at=? WHERE id=?`,status,nowStr,parentID)
 	return err
 }
+
+
+func (s *BusStore) pollTeamWake(ctx context.Context, agentID string) (PollTeamWakeOutput,error) {
+	agentID=strings.TrimSpace(agentID)
+	if agentID=="" { return PollTeamWakeOutput{},errors.New("agent_id is required") }
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now:=s.currentTime()
+	if err:=s.expireTeamDeliveriesLocked(ctx,now,"");err!=nil{return PollTeamWakeOutput{},err}
+	nowStr:=formatUTC(now)
+	tx,err:=s.db.BeginTx(ctx,nil);if err!=nil{return PollTeamWakeOutput{},err}
+	defer func(){_ = tx.Rollback()}()
+	rows,err:=tx.QueryContext(ctx,`
+		SELECT d.id,d.parent_request_id,d.child_task_id,t.title,t.target_role,r.claim_timeout_seconds,r.deadline_at
+		FROM team_deliveries d JOIN tasks t ON t.id=d.child_task_id
+		JOIN team_requests r ON r.id=d.parent_request_id
+		WHERE d.participant_id=? AND d.state IN ('wake_pending','queued')
+		ORDER BY d.seq ASC
+	`,agentID)
+	if err!=nil{return PollTeamWakeOutput{},err}
+	type wakeRow struct{delivery,parent,task,title,role string;claimTimeout int;deadline string}
+	items:=[]wakeRow{}
+	for rows.Next(){var x wakeRow;if err:=rows.Scan(&x.delivery,&x.parent,&x.task,&x.title,&x.role,&x.claimTimeout,&x.deadline);err!=nil{_ = rows.Close();return PollTeamWakeOutput{},err};items=append(items,x)}
+	if err:=rows.Err();err!=nil{_ = rows.Close();return PollTeamWakeOutput{},err};_ = rows.Close()
+	out:=PollTeamWakeOutput{Notifications:[]TeamWakeNotification{}}
+	for _,x:=range items{
+		claimDeadline:=""
+		if x.claimTimeout>0{
+			d:=now.Add(time.Duration(x.claimTimeout)*time.Second)
+			if x.deadline!=""{if overall,parseErr:=time.Parse(time.RFC3339Nano,x.deadline);parseErr==nil&&overall.Before(d){d=overall}}
+			claimDeadline=formatUTC(d)
+		}
+		res,err:=tx.ExecContext(ctx,`UPDATE team_deliveries SET state='woken',woken_at=?,claim_deadline_at=?,updated_at=? WHERE id=? AND state IN ('wake_pending','queued')`,nowStr,claimDeadline,nowStr,x.delivery)
+		if err!=nil{return PollTeamWakeOutput{},err}
+		if n,_:=res.RowsAffected();n==1{
+			out.Notifications=append(out.Notifications,TeamWakeNotification{ParentRequestID:x.parent,DeliveryID:x.delivery,TaskID:x.task,Title:x.title,Role:x.role})
+		}
+	}
+	if err:=tx.Commit();err!=nil{return PollTeamWakeOutput{},err}
+	return out,nil
+}
+
+func (s *BusStore) teamResult(ctx context.Context, ownerID,clientID,sessionID,requestID,deliveryID string) (TeamResultOutput,error) {
+	ownerID,clientID,sessionID=requestTrim(ownerID),requestTrim(clientID),requestTrim(sessionID)
+	requestID,deliveryID=requestTrim(requestID),requestTrim(deliveryID)
+	if ownerID==""||clientID==""||sessionID==""||requestID=="" { return TeamResultOutput{},errors.New("owner_id, client_id, session_id, and request_id are required") }
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now:=s.currentTime()
+	if err:=s.expireTeamDeliveriesLocked(ctx,now,requestID);err!=nil{return TeamResultOutput{},err}
+	var status string
+	err:=s.db.QueryRowContext(ctx,`SELECT status FROM team_requests WHERE id=? AND owner_id=? AND client_id=? AND session_id=?`,requestID,ownerID,clientID,sessionID).Scan(&status)
+	if errors.Is(err,sql.ErrNoRows){return TeamResultOutput{},errors.New("team request not found")}
+	if err!=nil{return TeamResultOutput{},err}
+	query:=`
+		SELECT d.id,d.participant_id,d.role_snapshot,d.state,d.result_ref,d.completed_at,d.last_error,d.failure_stage,
+		       t.id,t.status,t.summary,t.artifact_key,COALESCE(a.content,'')
+		FROM team_deliveries d JOIN tasks t ON t.id=d.child_task_id
+		LEFT JOIN artifacts a ON a.artifact_key=t.artifact_key AND a.task_id=t.id AND a.owner_id=t.owner_id AND a.session_id=t.session_id
+		WHERE d.parent_request_id=?`
+	args:=[]any{requestID}
+	if deliveryID!=""{query+=` AND d.id=?`;args=append(args,deliveryID)}
+	query+=` ORDER BY d.seq ASC`
+	rows,err:=s.db.QueryContext(ctx,query,args...);if err!=nil{return TeamResultOutput{},err}
+	defer rows.Close()
+	out:=TeamResultOutput{RequestID:requestID,Status:status,Results:[]TeamResultItem{}}
+	for rows.Next(){
+		var item TeamResultItem
+		var state,resultRef,lastError,failureStage string
+		if err:=rows.Scan(&item.DeliveryID,&item.ParticipantID,&item.RoleSnapshot,&state,&resultRef,&item.CompletedAt,&lastError,&failureStage,
+			&item.TaskID,&item.TaskStatus,&item.Summary,&item.ArtifactKey,&item.FullContent);err!=nil{return TeamResultOutput{},err}
+		if item.TaskStatus=="completed"&&item.ArtifactKey!=""&&item.FullContent!=""{item.ResultAvailable=true
+		}else if item.TaskStatus=="completed"&&item.ArtifactKey!=""{item.ResultError="artifact_missing"
+		}else if item.TaskStatus=="completed"&&item.Summary!=""{item.ResultAvailable=true
+		}else if state=="unreachable"||item.TaskStatus=="failed"{item.ResultError=lastError;if item.ResultError==""{item.ResultError=failureStage}}
+		out.Results=append(out.Results,item)
+	}
+	if err:=rows.Err();err!=nil{return TeamResultOutput{},err}
+	if deliveryID!=""&&len(out.Results)==0{return TeamResultOutput{},errors.New("team delivery not found")}
+	return out,nil
+}
+
+func requestTrim(value string) string { return strings.TrimSpace(value) }
