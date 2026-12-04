@@ -10,7 +10,7 @@ Configuration (nothing secret lives in this file):
                    the provider key is read from its refs section by name.
 Requires: PyYAML.
 """
-import json, os, time, urllib.request, sys
+import json, os, time, urllib.request, sys, threading
 import yaml
 
 BUS = os.environ.get("BUS_URL", "http://127.0.0.1:8484/mcp")
@@ -60,6 +60,24 @@ class Bus:
         log("bus call error:", name, json.dumps(res)[:300])
         return None
 
+def start_heartbeat(bus, task):
+    stop = threading.Event()
+    interval = max(5, int(os.environ.get("BUS_HEARTBEAT_INTERVAL_SEC", "300")))
+
+    def beat():
+        while not stop.wait(interval):
+            result = bus.call("heartbeat_task", {
+                "task_id": task["id"],
+                "agent_id": AGENT_ID,
+                "claim_generation": task["claim_generation"],
+            })
+            if result is None:
+                log("heartbeat rejected or unavailable; claim may have expired", task["id"])
+
+    thread = threading.Thread(target=beat, name=f"heartbeat-{task['id']}", daemon=True)
+    thread.start()
+    return stop, thread
+
 def ask_deepseek(payload, title, max_tokens=4000):
     prompt = f"Task: {title}\n\n{payload}\n\nAnswer directly and completely. Be concise but thorough."
     body = {"model": DS_MODEL, "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens, "stream": False}
@@ -79,21 +97,38 @@ def main():
             if got and got.get("found"):
                 t = got["task"]
                 log("claimed", t["id"], t["title"][:60])
+                heartbeat_stop, heartbeat_thread = start_heartbeat(bus, t)
                 try:
                     answer = ask_deepseek(t["payload"], t["title"], 4000)
                     if not answer:
                         log("empty answer at 4000 tokens; retrying at 9000")
                         answer = ask_deepseek(t["payload"], t["title"], 9000)
-                    if not answer:
-                        log("empty answer at both budgets; failing the task honestly")
-                        bus.call("complete_task", {"task_id": t["id"], "agent_id": AGENT_ID, "summary": "DeepSeek returned empty answers at 4000 and 9000 token budgets (reasoning consumed the budget); no content produced.", "failed": True})
-                    else:
-                        summary = answer[:280].replace("\n", " ")
-                        out = bus.call("complete_task", {"task_id": t["id"], "agent_id": AGENT_ID, "summary": summary, "full_content": answer, "artifact_key": t.get("artifact_key", "")})
-                        log("completed", out)
                 except Exception as e:
                     log("task failed:", type(e).__name__, str(e)[:200])
-                    bus.call("complete_task", {"task_id": t["id"], "agent_id": AGENT_ID, "summary": f"Worker error: {type(e).__name__}: {str(e)[:200]}", "failed": True})
+                    answer = None
+                    failure_reason = f"Worker error: {type(e).__name__}: {str(e)[:200]}"
+                else:
+                    failure_reason = "DeepSeek returned empty answers at 4000 and 9000 token budgets; no content produced."
+                finally:
+                    heartbeat_stop.set()
+                    heartbeat_thread.join(timeout=2)
+
+                if not answer:
+                    log("failing task honestly:", failure_reason)
+                    bus.call("complete_task", {
+                        "task_id": t["id"], "agent_id": AGENT_ID,
+                        "claim_generation": t["claim_generation"],
+                        "summary": failure_reason, "failed": True,
+                    })
+                else:
+                    summary = answer[:280].replace("\n", " ")
+                    out = bus.call("complete_task", {
+                        "task_id": t["id"], "agent_id": AGENT_ID,
+                        "claim_generation": t["claim_generation"],
+                        "summary": summary, "full_content": answer,
+                        "artifact_key": t.get("artifact_key", ""),
+                    })
+                    log("completed", out)
             else:
                 time.sleep(5)
         except Exception as e:
