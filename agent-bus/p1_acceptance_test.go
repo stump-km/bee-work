@@ -167,6 +167,10 @@ func TestLegacyLeaseTimestampIsNormalizedOnOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Simulate a database created before migration 5 was introduced.
+	if _, err := store.db.Exec("DELETE FROM schema_migrations WHERE version=5"); err != nil {
+		t.Fatal(err)
+	}
 	_, err = store.db.Exec("INSERT INTO tasks (id,title,target_role,payload,created_by,status,lease_expires,updated_at) VALUES ('legacy-lease','legacy','test','payload','test','in_progress','2026-12-04T11:00:00.1Z','2026-12-04T10:59:00Z')")
 	if err != nil {
 		t.Fatal(err)
