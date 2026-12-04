@@ -298,7 +298,7 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("record schema migration: %w", err)
 	}
-	if err := normalizeLeaseTimestamps(db); err != nil {
+	if err := normalizeLeaseTimestampsOnce(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("normalize lease timestamps: %w", err)
 	}
@@ -329,8 +329,26 @@ func (s *BusStore) currentTime() time.Time {
 	return time.Now().UTC()
 }
 
-func normalizeLeaseTimestamps(db *sql.DB) error {
-	rows, err := db.Query(`SELECT id, lease_expires FROM tasks WHERE lease_expires != ''`)
+// normalizeLeaseTimestampsOnce is migration 5. It normalizes legacy lease
+// strings exactly once; doing a full scan and rewrite on every process start
+// makes startup time grow with the number of active tasks.
+func normalizeLeaseTimestampsOnce(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var applied int
+	err = tx.QueryRow(`SELECT 1 FROM schema_migrations WHERE version = 5`).Scan(&applied)
+	if err == nil {
+		return tx.Commit()
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	rows, err := tx.Query(`SELECT id, lease_expires FROM tasks WHERE lease_expires != ''`)
 	if err != nil {
 		return err
 	}
@@ -356,15 +374,13 @@ func normalizeLeaseTimestamps(db *sql.DB) error {
 	}
 	_ = rows.Close()
 
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
 	for _, item := range updates {
 		if _, err := tx.Exec(`UPDATE tasks SET lease_expires=? WHERE id=?`, item.value, item.id); err != nil {
 			return err
 		}
+	}
+	if _, err := tx.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES(5, ?)`, formatUTC(time.Now().UTC())); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
