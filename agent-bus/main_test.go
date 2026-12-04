@@ -200,4 +200,7 @@ func TestLegacyDatabaseReceivesFencingMigration(t *testing.T) {
     for _, required := range []string{"claim_generation", "attempt_count", "last_error"} {
         if !columns[required] { t.Errorf("migration did not add %s", required) }
     }
+    var versionCount int
+    if err := store.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = 1`).Scan(&versionCount); err != nil { t.Fatal(err) }
+    if versionCount != 1 { t.Fatalf("schema migration version 1 rows = %d, want 1", versionCount) }
 }
