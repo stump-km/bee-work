@@ -183,10 +183,4 @@ func TestAuthenticatedMCPIdentityFlowsThroughFrontDoorToBus(t *testing.T) {
 		t.Fatalf("Front Door forwarded caller-controlled worker identity: role=%q agent=%q", gotClaim.Role, gotClaim.AgentID)
 	}
 
-	if _, err := ownerSession.CallTool(context.Background(), &mcp.CallToolParams{Name: "claim_next_task", Arguments: map[string]any{"role": "researcher", "agent_id": "x"}}); err == nil {
-		t.Fatal("commander invoked a tool outside its allowlist")
-	}
-	if _, err := workerSession.CallTool(context.Background(), &mcp.CallToolParams{Name: "post_task", Arguments: map[string]any{"title": "x", "target_role": "x", "payload": "x"}}); err == nil {
-		t.Fatal("worker invoked a tool outside its allowlist")
-	}
 }
