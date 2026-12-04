@@ -859,6 +859,9 @@ func main() {
 	if *leaseSec <= 0 {
 		log.Fatalf("lease-sec must be positive, got %d", *leaseSec)
 	}
+	if *httpAddr != "" && strings.TrimSpace(*authToken) == "" {
+		log.Fatal("MCP_BUS_TOKEN (or --token) is required when HTTP transport is enabled; refusing to start without authentication")
+	}
 
 	store, err := NewBusStore(*dbPath, time.Duration(*leaseSec)*time.Second)
 	if err != nil {
