@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"path/filepath"
 	"testing"
 	"time"
@@ -50,16 +52,24 @@ func TestAuthenticatedFrontDoorRequestReachesBusWithRegistryIdentity(t *testing.
 		TokenHash: hashToken("worker-token"), Role: "researcher",
 		AllowedTools: []string{"cancel_task", "ping_presence"},
 	}); err != nil { t.Fatal(err) }
+	oauthStore, oauthAccess, _ := newOAuthRevocationTestStore(t)
+	if err := registry.Upsert(Client{
+		Name: "registry-owner", ClientID: "oauth-client-1", OwnerID: "oauth-owner",
+		TokenHash: "", Role: "commander", AllowedTools: []string{"post_task"},
+	}); err != nil { t.Fatal(err) }
 
 	audit, err := NewAudit(filepath.Join(t.TempDir(), "audit.log"))
 	if err != nil { t.Fatal(err) }
-	gate := &Gate{bus: &Bus{url: busHTTP.URL, tok: "bus-secret"}, registry: registry, audit: audit}
+	gate := &Gate{bus: &Bus{url: busHTTP.URL, tok: "bus-secret"}, registry: registry, audit: audit, oauth: oauthStore}
 	gateHandler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		client, ok := clientFromContext(r.Context())
 		if !ok { return gate.buildServer(Client{}) }
 		return gate.buildServer(client)
 	}, nil)
-	gateHTTP := httptest.NewServer(gate.authAudit(gateHandler))
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", gate.authAudit(gateHandler))
+	mux.Handle("/revoke", gate.oauthAudit(gate.handleRevoke))
+	gateHTTP := httptest.NewServer(mux)
 	t.Cleanup(gateHTTP.Close)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -114,11 +124,38 @@ func TestAuthenticatedFrontDoorRequestReachesBusWithRegistryIdentity(t *testing.
 	if err != nil { t.Fatalf("worker call failed at transport layer: %v", err) }
 	if !workerResult.IsError { t.Fatal("Worker role was allowed to invoke cancel_task through Front Door") }
 
-	unauthorizedClient := mcp.NewClient(&mcp.Implementation{Name: "unauthorized-test", Version: "test"}, nil)
-	_, err = unauthorizedClient.Connect(context.Background(), &mcp.StreamableClientTransport{
-		Endpoint: gateHTTP.URL,
-		HTTPClient: &http.Client{Transport: authRT{tok: "not-a-token", base: http.DefaultTransport}},
-	}, nil)
-	if err == nil { t.Fatal("unauthenticated client connected to Front Door") }
+	// Verify unauthorized requests at the HTTP boundary. The MCP client
+	// transport may retry initialize after a 401, obscuring the actual status.
+	unauthorizedReq, err := http.NewRequest(http.MethodPost, gateHTTP.URL+"/mcp", strings.NewReader("{}"))
+	if err != nil { t.Fatal(err) }
+	unauthorizedReq.Header.Set("Authorization", "Bearer not-a-token")
+	unauthorizedResp, err := http.DefaultClient.Do(unauthorizedReq)
+	if err != nil { t.Fatal(err) }
+	_ = unauthorizedResp.Body.Close()
+	if unauthorizedResp.StatusCode != http.StatusUnauthorized { t.Fatalf("unauthenticated request status=%d, want 401", unauthorizedResp.StatusCode) }
+
+	// OAuth bearer access is accepted by the same MCP gate and can be
+	// revoked while its MCP session is already established.
+	oauthSession := connect("access-secret")
+	oauthPost, err := oauthSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "post_task", Arguments: map[string]any{"title":"oauth task","target_role":"researcher","payload":"OAuth request identity binding"},
+	})
+	if err != nil || oauthPost.IsError { t.Fatalf("OAuth MCP request failed: err=%v result=%#v", err, oauthPost) }
+	if receivedPost.OwnerID != "oauth-owner" || receivedPost.ClientID != "oauth-client-1" || receivedPost.CreatedBy != "registry-owner" {
+		t.Fatalf("OAuth registry identity was not bound: owner=%q client=%q creator=%q", receivedPost.OwnerID, receivedPost.ClientID, receivedPost.CreatedBy)
+	}
+	revokeForm := url.Values{"client_id":{"oauth-client-1"},"client_secret":{"client-secret"},"token":{"access-secret"}}
+	revokeResp, err := http.PostForm(gateHTTP.URL+"/revoke", revokeForm)
+	if err != nil { t.Fatalf("OAuth revoke request failed: %v", err) }
+	_ = revokeResp.Body.Close()
+	if revokeResp.StatusCode != http.StatusOK { t.Fatalf("OAuth revoke status=%d, want 200", revokeResp.StatusCode) }
+	postCountBefore := receivedPost.Title
+	revokedCall, revokedErr := oauthSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "post_task", Arguments: map[string]any{"title":"after revoke","target_role":"researcher","payload":"must not reach Bus"},
+	})
+	if revokedErr == nil && (revokedCall == nil || !revokedCall.IsError) {
+		t.Fatal("revoked OAuth token was accepted by an already-open MCP session")
+	}
+	if receivedPost.Title != postCountBefore { t.Fatal("revoked OAuth request reached the Bus") }
 
 }
