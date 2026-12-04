@@ -80,8 +80,8 @@ WORKER_GATE_TOKEN="$(tr -d '\r\n' < "$DATA_DIR/local-test-worker.token")"
 start_service chat-gateway env BUS_URL="http://127.0.0.1:8585/mcp" \
   BUS_TOKEN="$CHAT_GATE_TOKEN" WEB_CODE="$WEB_CODE" LISTEN="127.0.0.1:9000" \
   COOKIE_SECURE=false "$BIN_DIR/chat-gateway"
-start_service test-worker env BUS_URL="http://127.0.0.1:8585/mcp" \
-  BUS_TOKEN="$WORKER_GATE_TOKEN" WORKER_ROLE=deepseek WORKER_AGENT_ID=local-test-worker \
+start_service test-worker env GATE_URL="http://127.0.0.1:8585/mcp" \
+  GATE_TOKEN="$WORKER_GATE_TOKEN" WORKER_ROLE=deepseek WORKER_AGENT_ID=local-test-worker \
   python3 "$ROOT/scripts/dev_worker.py"
 
 for attempt in $(seq 1 30); do
