@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -25,7 +26,7 @@ func TestTeamCommandResolvesOwnerRosterAndCreatesModeSpecificFanout(t *testing.T
 	}
 	// Make agent-b a stale but still registered member of Owner A's roster.
 	stale := formatUTC(now.Add(-2*time.Hour))
-	if _, err := store.db.Exec(`UPDATE agents SET last_seen=? WHERE agent_id='agent-b'`,stale); err != nil { t.Fatal(err) }
+	if _, err := store.db.Exec(`UPDATE agents SET last_seen=?, empty_strikes=9 WHERE agent_id='agent-b'`,stale); err != nil { t.Fatal(err) }
 	if _, err := store.db.Exec(`UPDATE owner_agent_presence SET last_seen=? WHERE agent_id='agent-b' AND owner_id='owner-a'`,stale); err != nil { t.Fatal(err) }
 
 	roster, err := callBusTool[TeamStatusOutput](t, ownerA, "team_status", map[string]any{
@@ -35,7 +36,11 @@ func TestTeamCommandResolvesOwnerRosterAndCreatesModeSpecificFanout(t *testing.T
 	if len(roster.Roster) != 3 { t.Fatalf("Owner A roster exposed %d agents, want 3: %+v",len(roster.Roster),roster.Roster) }
 	for _, item := range roster.Roster {
 		if item.AgentID == "agent-d" { t.Fatal("Owner A roster leaked Owner B participant") }
-		if item.AgentID == "agent-b" && item.Tier != "registered" { t.Fatalf("stale participant tier=%q, want registered",item.Tier) }
+		if item.AgentID == "agent-b" {
+			if item.Tier != "registered" { t.Fatalf("stale participant tier=%q, want registered",item.Tier) }
+			if item.EmptyStrikes != 0 { t.Fatalf("Owner roster leaked global empty strikes: %d",item.EmptyStrikes) }
+			if item.LastSeen != stale { t.Fatalf("Owner roster leaked global LastSeen: %s",item.LastSeen) }
+		}
 	}
 
 	roleActive, err := callBusTool[TeamCommandOutput](t, ownerA, "team_command", map[string]any{
@@ -95,4 +100,25 @@ func TestTeamCommandResolvesOwnerRosterAndCreatesModeSpecificFanout(t *testing.T
 		"owner_id":"owner-empty","client_id":"empty-client","session_id":"mcp-client:empty-client",
 		"instruction":"must not silently succeed","dispatch_mode":"broadcast",
 	}); err == nil { t.Fatal("empty audience was reported as a successful broadcast") }
+}
+
+func TestTeamActorMustMatchSignedOwnerClientAndSession(t *testing.T) {
+	base := busActorClaims{ClientID:"owner-client",OwnerID:"owner-a",Role:"commander"}
+	ctx := context.WithValue(context.Background(),busActorContextKey{},base)
+	if err := validateTeamActor(ctx,"owner-a","owner-client","mcp-client:owner-client"); err != nil {
+		t.Fatalf("valid signed team actor rejected: %v",err)
+	}
+	cases := []struct{name string; actor busActorClaims; owner,client,session string}{
+		{"wrong owner",base,"owner-b","owner-client","mcp-client:owner-client"},
+		{"wrong client",base,"owner-a","other-client","mcp-client:owner-client"},
+		{"wrong session",base,"owner-a","owner-client","mcp-client:other-client"},
+		{"worker role",busActorClaims{ClientID:"owner-client",OwnerID:"owner-a",Role:"researcher"},"owner-a","owner-client","mcp-client:owner-client"},
+		{"missing owner",busActorClaims{ClientID:"owner-client",Role:"commander"},"owner-a","owner-client","mcp-client:owner-client"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name,func(t *testing.T){
+			ctx:=context.WithValue(context.Background(),busActorContextKey{},tc.actor)
+			if err:=validateTeamActor(ctx,tc.owner,tc.client,tc.session);err==nil { t.Fatal("invalid signed team actor was accepted") }
+		})
+	}
 }
