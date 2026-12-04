@@ -60,6 +60,12 @@ func TestOAuthRevokeRequiresOwningClientAuthentication(t *testing.T) {
 	if err := store.RevokeToken("another-client", "client-secret", access); err == nil || err.Error() != "invalid_client" {
 		t.Fatalf("unknown client error = %v, want invalid_client", err)
 	}
+	if err := store.RevokeToken("oauth-client-1", "wrong-secret", ""); err == nil || err.Error() != "invalid_client" {
+		t.Fatalf("empty token must still require valid client credentials, got %v", err)
+	}
+	if err := store.RevokeToken("oauth-client-1", "client-secret", ""); err != nil {
+		t.Fatalf("authenticated empty-token no-op should succeed, got %v", err)
+	}
 	if err := store.RevokeToken("oauth-client-1", "client-secret", "unknown-token"); err != nil {
 		t.Fatalf("unknown token should be an idempotent no-op, got %v", err)
 	}
