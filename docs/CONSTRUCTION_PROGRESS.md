@@ -39,7 +39,7 @@ This file tracks implementation against the bee-work construction handbook. A ph
 - Cancellation is idempotent for an already-cancelled task. Completed and failed tasks cannot be cancelled. Stale Worker heartbeat/completion requests are fenced by the generation change.
 - Front Door exposes cancellation only to commander/admin clients and overwrites caller-supplied Owner ID with the registry-bound identity. Worker roles cannot invoke it through the Gate.
 
-**Remaining P1 work:** review cancellation races across independent Bus processes. Cancellation state transitions, stale-worker fencing, owner authorization, and local-stack compatibility are covered by CI. Clock-jump behavior is explicitly tested: backward steps cannot shorten a lease, while forward steps may cause early reclaim but generation fencing prevents stale completion. This is not a substitute for synchronized clocks across hosts.
+**P1 acceptance:** cancellation-versus-completion is now raced across two independent BusStore instances sharing one SQLite file; exactly one terminal transition wins, with one terminal event and winner-consistent generation/lease/receipt state. Cancellation state transitions, stale-worker fencing, owner authorization, and local-stack compatibility pass CI. Clock-jump behavior is explicitly tested: backward steps cannot shorten a lease, while forward steps may cause early reclaim but generation fencing prevents stale completion. Synchronized clocks across hosts remain an operational requirement.
 
 ## P2 — Identity, authorization, and resource isolation
 
@@ -56,9 +56,11 @@ This file tracks implementation against the bee-work construction handbook. A ph
 - Added Front Door middleware tests proving authenticated requests receive registry-bound Client/Owner/Role identity, disabled static credentials are rejected on the next request, and invalid credentials do not reach the handler.
 - Added commander-versus-worker default-deny allowlist tests for tools and resources.
 - Added an authenticated Front Door → Bus MCP integration test covering bearer authentication, tool policy, and registry-bound identity injection. The Bus endpoint is a deterministic MCP fixture; Bus state behavior is tested separately.
+- Extended the integration coverage to exercise the role-specific registered-tool matrix and OAuth access-token revocation. An already-open MCP session is rejected on its next request after `/revoke` invalidates its access token.
+- Front Door Bus MCP handshakes now inherit the caller's operation context; per-call HTTP transports close idle connections after session shutdown. A regression test covers a non-responsive Bus handshake.
 - Added tenant-scoped agent presence records keyed by Agent/Owner/Client. Claim, heartbeat, completion, and authenticated presence pings refresh the relevant tenant association; owner-scoped board snapshots expose only associated agents, while admin snapshots retain the global roster.
 
-**Remaining P2 work:** extend the Front Door → Bus integration fixture to cover the full registered-tool matrix and OAuth token revocation in one end-to-end path; complete the security audit review. Artifact-key collision rollback and authorization rejection rollback are covered by regression tests.
+**Remaining P2 work:** complete the security audit review. Artifact-key collision rollback and authorization rejection rollback are covered by regression tests.
 
 ## P3–P6 — Team Orchestrator and operations
 
