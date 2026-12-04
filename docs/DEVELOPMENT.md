@@ -29,6 +29,8 @@ Never place runtime state in source directories or commit it. Keep SQLite databa
 
 The CI workflow performs build, test, vet, formatting, and Python syntax checks only. It does not contact an external model provider and does not require deployment secrets.
 
+For local HTTP-only Chat Gateway testing, set `COOKIE_SECURE=false` explicitly; the default is `true` and should remain enabled behind HTTPS in deployed environments.
+
 ## Current scope
 
 This document establishes the P0 build/test baseline. It does not claim that the services can be safely deployed together from a clean checkout yet. Runtime startup configuration and isolated integration fixtures will be documented as their contracts are verified in the P0/P1 work.
