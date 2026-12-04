@@ -42,6 +42,18 @@ func (a authRT) RoundTrip(r *http.Request) (*http.Response, error) {
 	return a.base.RoundTrip(r)
 }
 
+// contextRT binds every HTTP exchange in an MCP session to the caller's
+// operation context. The MCP SDK may create request contexts internally;
+// this wrapper ensures an outer deadline still bounds the handshake.
+type contextRT struct {
+	ctx  context.Context
+	base http.RoundTripper
+}
+
+func (a contextRT) RoundTrip(r *http.Request) (*http.Response, error) {
+	return a.base.RoundTrip(r.WithContext(a.ctx))
+}
+
 type Bus struct {
 	url, tok string
 }
@@ -60,7 +72,7 @@ func (b *Bus) connect(ctx context.Context) (*mcp.ClientSession, *http.Transport,
 	c := mcp.NewClient(&mcp.Implementation{Name: "front-door-gate", Version: "1.0.0"}, nil)
 	session, err := c.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:   b.url,
-		HTTPClient: &http.Client{Transport: authRT{tok: b.tok, base: tr}},
+		HTTPClient: &http.Client{Transport: authRT{tok: b.tok, base: contextRT{ctx: ctx, base: tr}}},
 	}, nil)
 	if err != nil {
 		tr.CloseIdleConnections()
