@@ -639,7 +639,7 @@ func buildServer(store *BusStore) *mcp.Server {
 			return nil, PostTaskOutput{}, err
 		}
 
-		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,claim_generation,occurred_at,details) VALUES(?,?,?,?,?,?)`, id, "created", creator, 0, nowStr, "task created"); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,owner_id,client_id,session_id,claim_generation,reason_code,occurred_at,details) VALUES(?,?,?,?,?,?,?,?,?,?)`, id, "created", creator, strings.TrimSpace(in.OwnerID), strings.TrimSpace(in.ClientID), strings.TrimSpace(in.SessionID), 0, "task_created", nowStr, "task created"); err != nil {
 			return nil, PostTaskOutput{}, err
 		}
 		if err := tx.Commit(); err != nil {
@@ -728,7 +728,7 @@ func buildServer(store *BusStore) *mcp.Server {
 		}
 		t.ClaimGeneration++
 		t.AttemptCount++
-		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,claim_generation,occurred_at,details) VALUES(?,?,?,?,?,?)`, t.ID, "claimed", agentID, t.ClaimGeneration, nowStr, "task claimed"); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,owner_id,client_id,session_id,claim_generation,reason_code,occurred_at,details) VALUES(?,?,?,?,?,?,?,?,?,?)`, t.ID, "claimed", agentID, t.OwnerID, t.ClientID, t.SessionID, t.ClaimGeneration, "task_claimed", nowStr, "task claimed"); err != nil {
 			return nil, ClaimTaskOutput{}, err
 		}
 		if err := tx.Commit(); err != nil {
@@ -881,7 +881,7 @@ func buildServer(store *BusStore) *mcp.Server {
 			if err != nil { return nil, CompleteTaskOutput{}, err }
 			if affected, err := artifactResult.RowsAffected(); err != nil { return nil, CompleteTaskOutput{}, err } else if affected != 1 { return nil, CompleteTaskOutput{}, fmt.Errorf("artifact key %q is already owned by another task", artKey) }
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,claim_generation,occurred_at,details) VALUES(?,?,?,?,?,?)`, taskID, status, agentID, generationToken, nowStr, "task terminal transition"); err != nil { return nil, CompleteTaskOutput{}, err }
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,owner_id,client_id,session_id,claim_generation,reason_code,occurred_at,details) VALUES(?,?,?,?,?,?,?,?,?,?)`, taskID, status, agentID, ownerID, clientID, sessionID, generationToken, map[bool]string{true: "worker_reported_failure", false: "task_completed"}[in.Failed], nowStr, "task terminal transition"); err != nil { return nil, CompleteTaskOutput{}, err }
 		if _, err := tx.ExecContext(ctx, `INSERT INTO completion_receipts(idempotency_key,task_id,claim_generation,actor_id,status,artifact_key,created_at) VALUES(?,?,?,?,?,?,?)`, idempotencyKey, taskID, generationToken, agentID, status, artKey, nowStr); err != nil { return nil, CompleteTaskOutput{}, err }
 		if err := tx.Commit(); err != nil { return nil, CompleteTaskOutput{}, err }
 		// Completing a task is also proof of life.
