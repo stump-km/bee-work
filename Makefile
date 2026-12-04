@@ -21,7 +21,7 @@ build:
 	@set -eu; for dir in $(GO_MODULES); do echo "==> go build ./... ($$dir)"; (cd $$dir && go build ./...); done
 
 python-check:
-	$(PYTHON) -m compileall -q deepseek-worker
+	$(PYTHON) -m compileall -q deepseek-worker scripts
 
 install-python:
 	$(PYTHON) -m pip install -r deepseek-worker/requirements.txt
