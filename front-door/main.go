@@ -794,7 +794,7 @@ func (s *OAuthStore) ConsumeRequest(id string) (AuthRequest, bool) {
 	h := hashToken(id)
 	for i := range s.data.Requests {
 		r := &s.data.Requests[i]
-		if r.IDHash == h && !r.Used && time.Now().Before(r.ExpiresAt) {
+		if secureHashEqual(r.IDHash, h) && !r.Used && time.Now().Before(r.ExpiresAt) {
 			before := cloneOAuthData(s.data)
 			r.Used = true
 			out := *r
