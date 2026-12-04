@@ -549,12 +549,54 @@ func safeAuditField(value string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func (a *Audit) Log(client, method, tool, path string, status int) {
+type AuditEvent struct {
+	EventID          string `json:"event_id"`
+	EventType        string `json:"event_type"`
+	OccurredAt       string `json:"occurred_at"`
+	ActorClientID    string `json:"actor_client_id"`
+	ActorAgentID     string `json:"actor_agent_id"`
+	OwnerID          string `json:"owner_id"`
+	SessionID        string `json:"session_id"`
+	TaskID           string `json:"task_id"`
+	ParentRequestID  string `json:"parent_request_id"`
+	ArtifactKey      string `json:"artifact_key"`
+	Decision         string `json:"decision"`
+	ReasonCode       string `json:"reason_code"`
+	RequestID        string `json:"request_id"`
+	Method           string `json:"method"`
+	Tool             string `json:"tool"`
+	Path             string `json:"path"`
+	Status           int    `json:"status"`
+}
+
+func (a *Audit) Record(event AuditEvent) {
+	if a == nil || a.out == nil { return }
+	if event.EventID == "" {
+		if id, err := randomString(18); err == nil { event.EventID = id } else { event.EventID = fmt.Sprintf("event-%d", time.Now().UnixNano()) }
+	}
+	if event.EventType == "" { event.EventType = "front_door_request" }
+	if event.OccurredAt == "" { event.OccurredAt = time.Now().UTC().Format(time.RFC3339Nano) }
+	if event.Decision == "" {
+		if event.Status >= 400 { event.Decision = "deny" } else { event.Decision = "allow" }
+	}
+	data, err := json.Marshal(event)
+	if err != nil { return }
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	fmt.Fprintf(a.out, "%s client=%s method=%s tool=%s path=%s status=%d\n",
-		time.Now().UTC().Format(time.RFC3339), safeAuditField(client), safeAuditField(method),
-		safeAuditField(tool), safeAuditField(path), status)
+	_, _ = fmt.Fprintln(a.out, string(data))
+}
+
+// Log remains as a compatibility wrapper for callers that only have
+// categorical metadata. New request middleware should use Record.
+func (a *Audit) Log(client, method, tool, path string, status int) {
+	reason := ""
+	if status >= 400 { reason = "REQUEST_REJECTED" }
+	decision := "allow"
+	if status >= 400 { decision = "deny" }
+	a.Record(AuditEvent{
+		ActorClientID: client, Method: method, Tool: tool, Path: path,
+		Status: status, Decision: decision, ReasonCode: reason,
+	})
 }
 
 /* ================= OAuth 2.1 authorization server =================
@@ -1500,6 +1542,7 @@ func (g *Gate) handleRevoke(w http.ResponseWriter, r *http.Request) {
 func (g *Gate) oauthAudit(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		detail := "metadata"
+		actorClientID := ""
 		switch r.URL.Path {
 		case "/register":
 			if r.Method == http.MethodPost {
@@ -1513,39 +1556,38 @@ func (g *Gate) oauthAudit(next http.HandlerFunc) http.HandlerFunc {
 				if json.Unmarshal(body, &probe) == nil {
 					host := ""
 					if len(probe.RedirectURIs) > 0 {
-						if u, err := url.Parse(probe.RedirectURIs[0]); err == nil {
-							host = u.Host
-						}
+						if u, err := url.Parse(probe.RedirectURIs[0]); err == nil { host = u.Host }
 					}
 					detail = fmt.Sprintf("register auth=%s grants=%s redir_host=%s", probe.TokenEndpointAuthMethod, strings.Join(probe.GrantTypes, ","), host)
 				}
 			}
 		case "/authorize":
 			if r.Method == http.MethodGet {
-				detail = "authorize client=" + r.URL.Query().Get("client_id")
-			} else {
-				detail = "authorize consent"
-			}
-		case "/token":
+				actorClientID = r.URL.Query().Get("client_id")
+				detail = "authorize client=" + actorClientID
+			} else { detail = "authorize consent" }
+		case "/token", "/revoke":
 			if r.Method == http.MethodPost {
 				body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
 				r.Body = io.NopCloser(bytes.NewReader(body))
 				if vals, err := url.ParseQuery(string(body)); err == nil {
-					detail = "token grant=" + vals.Get("grant_type")
+					actorClientID = vals.Get("client_id")
+					if r.URL.Path == "/token" { detail = "token grant=" + vals.Get("grant_type") }
+					if r.URL.Path == "/revoke" { detail = "revoke token_type_hint=" + vals.Get("token_type_hint") }
 				}
-			}
-		case "/revoke":
-			if r.Method == http.MethodPost {
-				body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
-				r.Body = io.NopCloser(bytes.NewReader(body))
-				if vals, err := url.ParseQuery(string(body)); err == nil {
-					detail = "revoke token_type_hint=" + vals.Get("token_type_hint")
-				}
+				if user, _, ok := r.BasicAuth(); ok && actorClientID == "" { actorClientID = user }
 			}
 		}
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		next(sw, r)
-		g.audit.Log("-", "oauth", detail, r.URL.Path, sw.status)
+		decision, reason := "allow", ""
+		if sw.status >= 400 { decision, reason = "deny", "OAUTH_REQUEST_REJECTED" }
+		g.audit.Record(AuditEvent{
+			EventType:"oauth_request",OccurredAt:time.Now().UTC().Format(time.RFC3339Nano),
+			ActorClientID:safeAuditField(actorClientID),Decision:decision,ReasonCode:reason,
+			RequestID:auditRequestID(r),Method:"oauth",Tool:safeAuditField(detail),
+			Path:safeAuditField(r.URL.Path),Status:sw.status,
+		})
 	}
 }
 
@@ -1592,56 +1634,83 @@ type rpcEnvelope struct {
 	Method string `json:"method"`
 	Params struct {
 		Name string `json:"name"`
-		URI  string `json:"uri"`
+		URI string `json:"uri"`
+		Arguments json.RawMessage `json:"arguments"`
 	} `json:"params"`
 }
 
-// rpcMeta extracts only the JSON-RPC method and (for tools/call) the tool
-// name from a request body, then restores the body untouched. It never
-// returns argument values, so it is safe for the audit log.
-func rpcMeta(r *http.Request) (method, tool string) {
-	method = r.Method
-	if r.Method != http.MethodPost || r.Body == nil {
-		return method, ""
-	}
+type requestAuditMeta struct {
+	Method string
+	Tool string
+	TaskID string
+	SessionID string
+	ParentRequestID string
+	ArtifactKey string
+}
+
+// rpcMeta extracts only stable identifiers and routing metadata. It restores
+// the request body byte-for-byte and never stores task payloads or credentials.
+func rpcMeta(r *http.Request) requestAuditMeta {
+	meta := requestAuditMeta{Method:r.Method}
+	if r.Method != http.MethodPost || r.Body == nil { return meta }
 	data, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
 	_ = r.Body.Close()
-	if err != nil {
-		return method, ""
-	}
+	if err != nil { return meta }
 	r.Body = io.NopCloser(bytes.NewReader(data))
 	r.ContentLength = int64(len(data))
-	r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil }
-
+	r.GetBody = func() (io.ReadCloser,error) { return io.NopCloser(bytes.NewReader(data)),nil }
 	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 {
-		return method, ""
-	}
+	if len(trimmed)==0 { return meta }
 	var envs []rpcEnvelope
-	if trimmed[0] == '[' {
-		if err := json.Unmarshal(trimmed, &envs); err != nil || len(envs) == 0 {
-			return method, ""
-		}
+	if trimmed[0]=='[' {
+		if err:=json.Unmarshal(trimmed,&envs);err!=nil||len(envs)==0{return meta}
 	} else {
-		var e rpcEnvelope
-		if err := json.Unmarshal(trimmed, &e); err != nil {
-			return method, ""
-		}
-		envs = []rpcEnvelope{e}
+		var envelope rpcEnvelope
+		if err:=json.Unmarshal(trimmed,&envelope);err!=nil{return meta}
+		envs=[]rpcEnvelope{envelope}
 	}
-	for _, e := range envs {
-		if e.Method != "" {
-			m := e.Method
-			t := ""
-			if m == "tools/call" {
-				t = e.Params.Name
-			} else if m == "resources/read" {
-				t = e.Params.URI
+	for _, envelope := range envs {
+		if envelope.Method=="" { continue }
+		meta.Method=envelope.Method
+		if envelope.Method=="tools/call" {
+			meta.Tool=envelope.Params.Name
+			var args struct {
+				TaskID string `json:"task_id"`
+				SessionID string `json:"session_id"`
+				ParentRequestID string `json:"parent_request_id"`
+				ArtifactKey string `json:"artifact_key"`
 			}
-			return m, t
+			if len(envelope.Params.Arguments)>0 { _=json.Unmarshal(envelope.Params.Arguments,&args) }
+			meta.TaskID=args.TaskID
+			meta.SessionID=args.SessionID
+			meta.ParentRequestID=args.ParentRequestID
+			meta.ArtifactKey=args.ArtifactKey
+		} else if envelope.Method=="resources/read" {
+			meta.Tool=envelope.Params.URI
 		}
+		return meta
 	}
-	return method, ""
+	return meta
+}
+
+func auditRequestID(r *http.Request) string {
+	if id:=strings.TrimSpace(r.Header.Get("X-Request-ID"));id!="" { return safeAuditField(id) }
+	if id,err:=randomString(12);err==nil{return id}
+	return fmt.Sprintf("request-%d",time.Now().UnixNano())
+}
+
+func auditEventForRequest(client Client, meta requestAuditMeta, r *http.Request, path string, status int, decision, reason string) AuditEvent {
+	clientID:=strings.TrimSpace(client.ClientID)
+	if clientID=="" { clientID=client.Name }
+	return AuditEvent{
+		EventType:"front_door_request",OccurredAt:time.Now().UTC().Format(time.RFC3339Nano),
+		ActorClientID:safeAuditField(clientID),ActorAgentID:safeAuditField(client.AgentID),
+		OwnerID:safeAuditField(client.OwnerID),SessionID:safeAuditField(meta.SessionID),
+		TaskID:safeAuditField(meta.TaskID),ParentRequestID:safeAuditField(meta.ParentRequestID),
+		ArtifactKey:safeAuditField(meta.ArtifactKey),Decision:decision,ReasonCode:reason,
+		RequestID:auditRequestID(r),Method:safeAuditField(meta.Method),Tool:safeAuditField(meta.Tool),
+		Path:safeAuditField(path),Status:status,
+	}
 }
 
 func requestToken(r *http.Request) string {
@@ -1846,18 +1915,18 @@ func (g *Gate) resolveClient(token string) (Client, bool) {
 
 func (g *Gate) authAudit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		method, tool := rpcMeta(r)
+		meta := rpcMeta(r)
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		client, ok := g.resolveClient(requestToken(r))
 		if !ok {
 			sw.Header().Set("WWW-Authenticate", g.wwwAuthenticate())
 			http.Error(sw, "unauthorized", http.StatusUnauthorized)
-			g.audit.Log("-", method, tool, "/mcp", sw.status)
+			g.audit.Record(auditEventForRequest(Client{}, meta, r, "/mcp", sw.status, "deny", "INVALID_CREDENTIAL"))
 			return
 		}
 		ctx := context.WithValue(r.Context(), clientCtxKey{}, client)
 		next.ServeHTTP(sw, r.WithContext(ctx))
-		g.audit.Log(client.Name, method, tool, "/mcp", sw.status)
+		g.audit.Record(auditEventForRequest(client, meta, r, "/mcp", sw.status, "allow", ""))
 	})
 }
 
@@ -1870,24 +1939,24 @@ func (g *Gate) authAudit(next http.Handler) http.Handler {
 func (g *Gate) pathAuthAudit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		const auditPath = "/k/REDACTED/mcp"
-		method, tool := rpcMeta(r)
+		meta := rpcMeta(r)
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		rest := strings.TrimPrefix(r.URL.Path, "/k/")
 		parts := strings.Split(rest, "/")
 		if len(parts) != 2 || parts[0] == "" || parts[1] != "mcp" {
 			http.NotFound(sw, r)
-			g.audit.Log("-", method, tool, auditPath, sw.status)
+			g.audit.Record(auditEventForRequest(Client{}, meta, r, auditPath, sw.status, "deny", "INVALID_PATH_SECRET"))
 			return
 		}
 		client, ok := g.registry.LookupPathSecret(parts[0])
 		if !ok {
 			http.NotFound(sw, r)
-			g.audit.Log("-", method, tool, auditPath, sw.status)
+			g.audit.Record(auditEventForRequest(Client{}, meta, r, auditPath, sw.status, "deny", "INVALID_PATH_SECRET"))
 			return
 		}
 		ctx := context.WithValue(r.Context(), clientCtxKey{}, client)
 		next.ServeHTTP(sw, r.WithContext(ctx))
-		g.audit.Log(client.Name, method, tool, auditPath, sw.status)
+		g.audit.Record(auditEventForRequest(client, meta, r, auditPath, sw.status, "allow", ""))
 	})
 }
 
