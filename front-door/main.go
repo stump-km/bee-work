@@ -156,76 +156,52 @@ func resultJSON(res *mcp.CallToolResult) string {
 
 // CallTool forwards one tool call to the real bus and returns its
 // structured result as JSON text.
-func (b *Bus) CallTool(ctx context.Context, name string, args map[string]any) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+func (b *Bus) CallToolAs(ctx context.Context, actor Client, name string, args map[string]any) (string,error) {
+	ctx,cancel:=context.WithTimeout(ctx,60*time.Second)
 	defer cancel()
 	var last error
-	for i := 0; i < 2; i++ {
-		cs, tr, err := b.connect(ctx)
-		if err != nil {
-			last = err
-			continue
-		}
-		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	for i:=0;i<2;i++ {
+		cs,tr,err:=b.connect(ctx,actor)
+		if err!=nil{last=err;continue}
+		res,err:=cs.CallTool(ctx,&mcp.CallToolParams{Name:name,Arguments:args})
 		_ = cs.Close()
 		tr.CloseIdleConnections()
-		if err != nil {
-			last = err
-			continue
-		}
-		if res.IsError {
-			return "", fmt.Errorf("bus tool %s: %s", name, resultText(res))
-		}
-		return resultJSON(res), nil
+		if err!=nil{last=err;continue}
+		if res.IsError{return "",fmt.Errorf("bus tool %s: %s",name,resultText(res))}
+		return resultJSON(res),nil
 	}
-	return "", last
+	return "",last
 }
 
-func (b *Bus) ReadState(ctx context.Context) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+func (b *Bus) ReadStateAs(ctx context.Context, actor Client) (string,error) {
+	ctx,cancel:=context.WithTimeout(ctx,30*time.Second)
 	defer cancel()
 	var last error
-	for i := 0; i < 2; i++ {
-		cs, tr, err := b.connect(ctx)
-		if err != nil {
-			last = err
-			continue
-		}
-		r, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "bus://state"})
+	for i:=0;i<2;i++ {
+		cs,tr,err:=b.connect(ctx,actor)
+		if err!=nil{last=err;continue}
+		r,err:=cs.ReadResource(ctx,&mcp.ReadResourceParams{URI:"bus://state"})
 		_ = cs.Close()
 		tr.CloseIdleConnections()
-		if err != nil {
-			last = err
-			continue
-		}
-		if len(r.Contents) == 0 {
-			return "", fmt.Errorf("empty bus://state")
-		}
-		return r.Contents[0].Text, nil
+		if err!=nil{last=err;continue}
+		if len(r.Contents)==0{return "",fmt.Errorf("empty bus://state")}
+		return r.Contents[0].Text,nil
 	}
-	return "", last
+	return "",last
 }
 
-// forward marshals a typed tool input, calls the bus, and unmarshals the
-// bus's structured output into the typed output value.
-func forward[In, Out any](ctx context.Context, b *Bus, name string, in In) (Out, error) {
+// forwardAs marshals a typed tool input and signs the Bus request with the
+// authenticated Front Door client identity.
+func forwardAs[In,Out any](ctx context.Context,b *Bus,actor Client,name string,in In)(Out,error){
 	var out Out
-	raw, err := json.Marshal(in)
-	if err != nil {
-		return out, err
-	}
+	raw,err:=json.Marshal(in)
+	if err!=nil{return out,err}
 	var args map[string]any
-	if err := json.Unmarshal(raw, &args); err != nil {
-		return out, err
-	}
-	res, err := b.CallTool(ctx, name, args)
-	if err != nil {
-		return out, err
-	}
-	if err := json.Unmarshal([]byte(res), &out); err != nil {
-		return out, fmt.Errorf("parse bus %s result: %w", name, err)
-	}
-	return out, nil
+	if err:=json.Unmarshal(raw,&args);err!=nil{return out,err}
+	res,err:=b.CallToolAs(ctx,actor,name,args)
+	if err!=nil{return out,err}
+	if err:=json.Unmarshal([]byte(res),&out);err!=nil{return out,fmt.Errorf("parse bus %s result: %w",name,err)}
+	return out,nil
 }
 
 /* ================= Bus tool schemas (mirror of agent-bus-mcp) ================= */
