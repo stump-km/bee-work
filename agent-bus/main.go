@@ -81,11 +81,18 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		task_id TEXT NOT NULL,
 		event_type TEXT NOT NULL,
 		actor_id TEXT NOT NULL DEFAULT '',
+		owner_id TEXT NOT NULL DEFAULT '',
+		client_id TEXT NOT NULL DEFAULT '',
+		session_id TEXT NOT NULL DEFAULT '',
 		claim_generation INTEGER NOT NULL DEFAULT 0,
+		reason_code TEXT NOT NULL DEFAULT '',
 		occurred_at TEXT NOT NULL,
 		details TEXT NOT NULL DEFAULT ''
 	);
 	CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, event_id);
+	CREATE INDEX IF NOT EXISTS idx_task_events_owner ON task_events(owner_id, event_id);
+	CREATE TRIGGER IF NOT EXISTS task_events_no_update BEFORE UPDATE ON task_events BEGIN SELECT RAISE(ABORT, 'task_events is append-only'); END;
+	CREATE TRIGGER IF NOT EXISTS task_events_no_delete BEFORE DELETE ON task_events BEGIN SELECT RAISE(ABORT, 'task_events is append-only'); END;
 
 	CREATE TABLE IF NOT EXISTS schema_migrations (
 		version INTEGER PRIMARY KEY,
@@ -172,6 +179,27 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		}
 	}
 
+	eventColumns := map[string]bool{}
+	eventRows, err := db.Query(`PRAGMA table_info(task_events)`)
+	if err != nil { _ = db.Close(); return nil, err }
+	for eventRows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := eventRows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil { _ = eventRows.Close(); _ = db.Close(); return nil, err }
+		eventColumns[name] = true
+	}
+	if err := eventRows.Err(); err != nil { _ = eventRows.Close(); _ = db.Close(); return nil, err }
+	_ = eventRows.Close()
+	for name, ddl := range map[string]string{
+		"owner_id": `ALTER TABLE task_events ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''`,
+		"client_id": `ALTER TABLE task_events ADD COLUMN client_id TEXT NOT NULL DEFAULT ''`,
+		"session_id": `ALTER TABLE task_events ADD COLUMN session_id TEXT NOT NULL DEFAULT ''`,
+		"reason_code": `ALTER TABLE task_events ADD COLUMN reason_code TEXT NOT NULL DEFAULT ''`,
+	} {
+		if !eventColumns[name] { if _, err := db.Exec(ddl); err != nil { _ = db.Close(); return nil, fmt.Errorf("migrate task_events.%s: %w", name, err) } }
+	}
+
 	artifactColumns := map[string]bool{}
 	arows, err := db.Query(`PRAGMA table_info(artifacts)`)
 	if err != nil { _ = db.Close(); return nil, err }
@@ -194,7 +222,7 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		}
 	}
 
-	if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?)`, formatUTC(time.Now().UTC())); err != nil {
+	if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?), (2, ?)`, formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC())); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("record schema migration: %w", err)
 	}
