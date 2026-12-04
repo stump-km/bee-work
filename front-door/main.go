@@ -1693,6 +1693,7 @@ func (g *Gate) pathAuthAudit(next http.Handler) http.Handler {
 
 func ownerIDForClient(c Client) string {
     if id := strings.TrimSpace(c.OwnerID); id != "" { return id }
+    if strings.EqualFold(strings.TrimSpace(c.Role), "admin") { return "*" }
     if strings.EqualFold(strings.TrimSpace(c.Role), "commander") { return strings.TrimSpace(c.Name) }
     return ""
 }
