@@ -237,7 +237,7 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 	}
 
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_task_events_owner ON task_events(owner_id, event_id)`); err != nil { _ = db.Close(); return nil, err }
-	if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?), (2, ?)`, formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC())); err != nil {
+	if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?), (2, ?), (3, ?)`, formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC()), formatUTC(time.Now().UTC())); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("record schema migration: %w", err)
 	}
