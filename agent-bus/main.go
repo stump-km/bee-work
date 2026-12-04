@@ -836,8 +836,13 @@ func buildServer(store *BusStore) *mcp.Server {
 		Description: "按 artifact_key 读取上游 Agent 写入的完整共享产物内容",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in GetArtifactInput) (*mcp.CallToolResult, GetArtifactOutput, error) {
 		key := strings.TrimSpace(in.ArtifactKey)
+		ownerID := strings.TrimSpace(in.OwnerID)
+		sessionID := strings.TrimSpace(in.SessionID)
 		if key == "" {
 			return nil, GetArtifactOutput{}, errors.New("artifact_key is required")
+		}
+		if ownerID == "" && sessionID == "" {
+			return nil, GetArtifactOutput{}, errors.New("owner_id or session_id is required to authorize artifact access")
 		}
 
 		store.mu.Lock()
@@ -845,8 +850,10 @@ func buildServer(store *BusStore) *mcp.Server {
 
 		var content, updatedAt string
 		err := store.db.QueryRowContext(ctx, `
-			SELECT content, updated_at FROM artifacts WHERE artifact_key = ?
-		`, key).Scan(&content, &updatedAt)
+			SELECT content, updated_at FROM artifacts
+			WHERE artifact_key = ?
+			  AND ((? != '' AND owner_id = ?) OR (? != '' AND session_id = ?))
+		`, key, ownerID, ownerID, sessionID, sessionID).Scan(&content, &updatedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, GetArtifactOutput{
 				Found:       false,
