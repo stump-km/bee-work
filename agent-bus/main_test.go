@@ -102,6 +102,13 @@ func TestClaimGenerationRejectsExpiredOwnerAndFencesLateCompletion(t *testing.T)
         "summary": "late result from stale owner must never win",
     })
     if err == nil { t.Fatal("stale owner completion was accepted") }
+    var statusAfterStale, claimantAfterStale string
+    var receiptsAfterStale int
+    if err := store.db.QueryRow(`SELECT status, claimed_by FROM tasks WHERE id=?`, posted.ID).Scan(&statusAfterStale, &claimantAfterStale); err != nil { t.Fatal(err) }
+    if err := store.db.QueryRow(`SELECT COUNT(*) FROM completion_receipts WHERE task_id=?`, posted.ID).Scan(&receiptsAfterStale); err != nil { t.Fatal(err) }
+    if statusAfterStale != "in_progress" || claimantAfterStale != "worker-b" || receiptsAfterStale != 0 {
+        t.Fatalf("stale completion had side effects: status=%s claimant=%s receipts=%d", statusAfterStale, claimantAfterStale, receiptsAfterStale)
+    }
 
     completed, err := callBusTool[CompleteTaskOutput](t, workerB, "complete_task", map[string]any{
         "task_id": posted.ID, "agent_id": "worker-b", "claim_generation": second.Task.ClaimGeneration,
