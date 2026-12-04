@@ -521,22 +521,33 @@ func (s *BusStore) teamStatus(ctx context.Context, ownerID, clientID, sessionID,
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now:=s.currentTime()
+	if err:=s.expireTeamDeliveriesLocked(ctx,now,requestID);err!=nil{return TeamStatusOutput{},err}
 	var parent TeamRequestRecord
 	var audienceJSON string
+	var requireSynthesis int
 	err = s.db.QueryRowContext(ctx, `
 		SELECT id, owner_id, client_id, session_id, instruction, dispatch_mode, audience_snapshot,
-		       coordinator_id, response_policy, status, created_by, created_at, updated_at
+		       coordinator_id, response_policy, idempotency_key, wake_timeout_seconds, claim_timeout_seconds,
+		       run_timeout_seconds, deadline_at, success_policy, quorum, require_synthesis,
+		       status, created_by, created_at, updated_at
 		FROM team_requests WHERE id=? AND owner_id=? AND client_id=? AND session_id=?
 	`, requestID, ownerID, clientID, sessionID).Scan(
 		&parent.ID,&parent.OwnerID,&parent.ClientID,&parent.SessionID,&parent.Instruction,&parent.DispatchMode,&audienceJSON,
-		&parent.CoordinatorID,&parent.ResponsePolicy,&parent.Status,&parent.CreatedBy,&parent.CreatedAt,&parent.UpdatedAt,
+		&parent.CoordinatorID,&parent.ResponsePolicy,&parent.IdempotencyKey,&parent.WakeTimeoutSeconds,&parent.ClaimTimeoutSeconds,
+		&parent.RunTimeoutSeconds,&parent.DeadlineAt,&parent.SuccessPolicy,&parent.Quorum,&requireSynthesis,
+		&parent.Status,&parent.CreatedBy,&parent.CreatedAt,&parent.UpdatedAt,
 	)
 	if errors.Is(err,sql.ErrNoRows) { return TeamStatusOutput{}, errors.New("team request not found") }
 	if err != nil { return TeamStatusOutput{},err }
+	parent.RequireSynthesis=requireSynthesis!=0
 	if err := json.Unmarshal([]byte(audienceJSON),&parent.AudienceSnapshot); err != nil { return TeamStatusOutput{},fmt.Errorf("decode audience snapshot: %w",err) }
 	rows,err:=s.db.QueryContext(ctx,`
-		SELECT d.id,d.parent_request_id,d.participant_id,d.role_snapshot,d.child_task_id,d.state,d.result_ref,d.created_at,d.updated_at,
-		       t.status,t.summary,t.artifact_key
+		SELECT d.id,d.parent_request_id,d.participant_id,d.role_snapshot,d.child_task_id,d.state,d.result_ref,
+		       d.wake_requested_at,d.wake_deadline_at,d.woken_at,d.claim_deadline_at,d.claimed_at,d.run_deadline_at,
+		       d.started_at,d.completed_at,d.failure_stage,d.last_error,d.created_at,d.updated_at,
+		       t.status,t.summary,t.artifact_key,
+		       CASE WHEN t.artifact_key!='' AND EXISTS(SELECT 1 FROM artifacts a WHERE a.artifact_key=t.artifact_key AND a.task_id=t.id AND a.owner_id=t.owner_id AND a.session_id=t.session_id) THEN 1 ELSE 0 END
 		FROM team_deliveries d JOIN tasks t ON t.id=d.child_task_id
 		WHERE d.parent_request_id=? ORDER BY d.seq ASC
 	`,requestID)
@@ -544,14 +555,23 @@ func (s *BusStore) teamStatus(ctx context.Context, ownerID, clientID, sessionID,
 	defer rows.Close()
 	for rows.Next(){
 		var item TeamDeliveryStatus
+		var resultAvailable int
 		d:=&item.Delivery
-		if err:=rows.Scan(&d.ID,&d.ParentRequestID,&d.ParticipantID,&d.RoleSnapshot,&d.ChildTaskID,&d.State,&d.ResultRef,&d.CreatedAt,&d.UpdatedAt,
-			&item.TaskStatus,&item.Summary,&item.ArtifactKey);err!=nil{return TeamStatusOutput{},err}
+		if err:=rows.Scan(&d.ID,&d.ParentRequestID,&d.ParticipantID,&d.RoleSnapshot,&d.ChildTaskID,&d.State,&d.ResultRef,
+			&d.WakeRequestedAt,&d.WakeDeadlineAt,&d.WokenAt,&d.ClaimDeadlineAt,&d.ClaimedAt,&d.RunDeadlineAt,
+			&d.StartedAt,&d.CompletedAt,&d.FailureStage,&d.LastError,&d.CreatedAt,&d.UpdatedAt,
+			&item.TaskStatus,&item.Summary,&item.ArtifactKey,&resultAvailable);err!=nil{return TeamStatusOutput{},err}
+		item.ResultAvailable=resultAvailable==1
 		item.Summary=truncateRunes(item.Summary,200)
 		out.Deliveries=append(out.Deliveries,item)
+		if d.State=="completed" { out.SuccessCount++ }
+		if d.State=="failed"||d.State=="unreachable" { out.FailedCount++ }
+		if d.State!="completed"&&d.State!="failed"&&d.State!="unreachable" { out.PendingCount++ }
 	}
 	if err:=rows.Err();err!=nil{return TeamStatusOutput{},err}
 	out.Request=&parent
+	out.Quorum=parent.Quorum
+	out.QuorumMet=parent.Quorum>0&&out.SuccessCount>=parent.Quorum
 	return out,nil
 }
 
@@ -613,4 +633,51 @@ func loadTeamRequestForCommandTx(ctx context.Context, tx *sql.Tx, requestID stri
 	}
 	if err:=rows.Err();err!=nil{return TeamRequestRecord{},nil,err}
 	return p,deliveries,nil
+}
+
+func (s *BusStore) expireTeamDeliveriesLocked(ctx context.Context, now time.Time, requestID string) error {
+	nowStr:=formatUTC(now)
+	tx,err:=s.db.BeginTx(ctx,nil);if err!=nil{return err}
+	defer func(){_ = tx.Rollback()}()
+	query:=`SELECT d.id,d.parent_request_id,d.child_task_id,d.state,d.failure_stage,t.claimed_by,t.claim_generation,t.owner_id,t.client_id,t.session_id
+		FROM team_deliveries d JOIN tasks t ON t.id=d.child_task_id
+		WHERE d.state IN ('wake_pending','woken','claimed','running')
+		AND ((d.state='wake_pending' AND d.wake_deadline_at!='' AND d.wake_deadline_at<=?)
+		 OR (d.state='woken' AND d.claim_deadline_at!='' AND d.claim_deadline_at<=?)
+		 OR (d.state IN ('claimed','running') AND d.run_deadline_at!='' AND d.run_deadline_at<=?))`
+	args:=[]any{nowStr,nowStr,nowStr}
+	if strings.TrimSpace(requestID)!=""{query+=` AND d.parent_request_id=?`;args=append(args,strings.TrimSpace(requestID))}
+	rows,err:=tx.QueryContext(ctx,query,args...);if err!=nil{return err}
+	type expired struct{id,parent,task,state,stage,claimed,owner,client,session string;generation int64}
+	items:=[]expired{}
+	for rows.Next(){var x expired;if err:=rows.Scan(&x.id,&x.parent,&x.task,&x.state,&x.stage,&x.claimed,&x.generation,&x.owner,&x.client,&x.session);err!=nil{_ = rows.Close();return err};items=append(items,x)}
+	if err:=rows.Err();err!=nil{_ = rows.Close();return err};_ = rows.Close()
+	parents:=map[string]bool{}
+	for _,x:=range items{
+		stage:="wake";reason:="wake_timeout"
+		if x.state=="woken"{stage="claim";reason="claim_timeout"}
+		if x.state=="claimed"||x.state=="running"{
+			stage="run";reason="run_timeout"
+			res,err:=tx.ExecContext(ctx,`UPDATE tasks SET status='failed',claimed_by='',lease_expires='',claim_generation=claim_generation+1,last_error=?,updated_at=? WHERE id=? AND status='in_progress' AND claim_generation=?`,reason,nowStr,x.task,x.generation)
+			if err!=nil{return err}
+			if n,_:=res.RowsAffected();n==1{
+				if _,err:=tx.ExecContext(ctx,`INSERT INTO task_events(task_id,event_type,actor_id,owner_id,client_id,session_id,claim_generation,reason_code,occurred_at,details) VALUES(?,?,?,?,?,?,?,?,?,?)`,x.task,"failed","team-orchestrator",x.owner,x.client,x.session,x.generation+1,reason,nowStr,"team delivery deadline expired");err!=nil{return err}
+			}
+		}
+		if _,err:=tx.ExecContext(ctx,`UPDATE team_deliveries SET state='unreachable',failure_stage=?,last_error=?,updated_at=? WHERE id=? AND state=?`,stage,reason,nowStr,x.id,x.state);err!=nil{return err}
+		parents[x.parent]=true
+	}
+	for parent:=range parents{if err:=refreshTeamRequestStatusTx(ctx,tx,parent,nowStr);err!=nil{return err}}
+	return tx.Commit()
+}
+
+func refreshTeamRequestStatusTx(ctx context.Context, tx *sql.Tx, parentID, nowStr string) error {
+	var total,completed,active int
+	if err:=tx.QueryRowContext(ctx,`SELECT COUNT(*),SUM(CASE WHEN state='completed' THEN 1 ELSE 0 END),SUM(CASE WHEN state NOT IN ('completed','failed','unreachable','cancelled') THEN 1 ELSE 0 END) FROM team_deliveries WHERE parent_request_id=?`,parentID).Scan(&total,&completed,&active);err!=nil{return err}
+	status:="failed"
+	if total>0{
+		switch{case active>0:status="running";case completed==total:status="completed";case completed>0:status="partial";default:status="failed"}
+	}
+	_,err:=tx.ExecContext(ctx,`UPDATE team_requests SET status=?,updated_at=? WHERE id=?`,status,nowStr,parentID)
+	return err
 }
