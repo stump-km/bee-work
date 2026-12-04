@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -151,7 +152,9 @@ func TestAuthenticatedMCPIdentityFlowsThroughFrontDoorToBus(t *testing.T) {
 		t.Helper()
 		base := http.DefaultTransport.(*http.Transport).Clone()
 		client := mcp.NewClient(&mcp.Implementation{Name: "front-door-e2e-test", Version: "test"}, nil)
-		session, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 			Endpoint: gateHTTP.URL,
 			HTTPClient: &http.Client{Transport: authRT{tok: token, base: base}},
 		}, nil)
@@ -161,7 +164,9 @@ func TestAuthenticatedMCPIdentityFlowsThroughFrontDoorToBus(t *testing.T) {
 	}
 
 	ownerSession := connect("owner-token")
-	ownerResult, err := ownerSession.CallTool(context.Background(), &mcp.CallToolParams{Name: "post_task", Arguments: map[string]any{
+	ownerCtx, ownerCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer ownerCancel()
+	ownerResult, err := ownerSession.CallTool(ownerCtx, &mcp.CallToolParams{Name: "post_task", Arguments: map[string]any{
 		"title": "identity binding", "target_role": "researcher", "payload": "test",
 		"owner_id": "forged-owner", "client_id": "forged-client", "created_by": "forged-creator",
 	}})
@@ -173,7 +178,9 @@ func TestAuthenticatedMCPIdentityFlowsThroughFrontDoorToBus(t *testing.T) {
 	}
 
 	workerSession := connect("worker-token")
-	workerResult, err := workerSession.CallTool(context.Background(), &mcp.CallToolParams{Name: "claim_next_task", Arguments: map[string]any{
+	workerCtx, workerCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer workerCancel()
+	workerResult, err := workerSession.CallTool(workerCtx, &mcp.CallToolParams{Name: "claim_next_task", Arguments: map[string]any{
 		"role": "admin", "agent_id": "forged-agent",
 	}})
 	if err != nil { t.Fatal(err) }
