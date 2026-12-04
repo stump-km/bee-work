@@ -77,8 +77,8 @@ start_service front-door env BUS_URL="http://127.0.0.1:8484/mcp" \
   OAUTH_STORE_PATH="$DATA_DIR/oauth.json" "$BIN_DIR/front-door"
 CHAT_GATE_TOKEN="$(tr -d '\r\n' < "$DATA_DIR/local-chat-gateway.token")"
 WORKER_GATE_TOKEN="$(tr -d '\r\n' < "$DATA_DIR/local-test-worker.token")"
-start_service chat-gateway env BUS_URL="http://127.0.0.1:8585/mcp" \
-  BUS_TOKEN="$CHAT_GATE_TOKEN" WEB_CODE="$WEB_CODE" LISTEN="127.0.0.1:9000" \
+start_service chat-gateway env GATE_URL="http://127.0.0.1:8585/mcp" \
+  GATE_TOKEN="$CHAT_GATE_TOKEN" WEB_CODE="$WEB_CODE" LISTEN="127.0.0.1:9000" \
   COOKIE_SECURE=false "$BIN_DIR/chat-gateway"
 start_service test-worker env GATE_URL="http://127.0.0.1:8585/mcp" \
   GATE_TOKEN="$WORKER_GATE_TOKEN" WORKER_ROLE=deepseek WORKER_AGENT_ID=local-test-worker \
