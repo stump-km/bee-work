@@ -149,6 +149,8 @@ type TeamStatusOutput struct {
 
 type PollTeamWakeInput struct {
 	AgentID string `json:"agent_id,omitempty"`
+	OwnerID  string `json:"owner_id,omitempty"`
+	ClientID string `json:"client_id,omitempty"`
 }
 
 type TeamWakeNotification struct {
@@ -683,9 +685,10 @@ func refreshTeamRequestStatusTx(ctx context.Context, tx *sql.Tx, parentID, nowSt
 }
 
 
-func (s *BusStore) pollTeamWake(ctx context.Context, agentID string) (PollTeamWakeOutput,error) {
+func (s *BusStore) pollTeamWake(ctx context.Context, agentID, ownerID string) (PollTeamWakeOutput,error) {
 	agentID=strings.TrimSpace(agentID)
-	if agentID=="" { return PollTeamWakeOutput{},errors.New("agent_id is required") }
+	ownerID=strings.TrimSpace(ownerID)
+	if agentID==""||ownerID=="" { return PollTeamWakeOutput{},errors.New("agent_id and owner_id are required") }
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now:=s.currentTime()
@@ -697,9 +700,9 @@ func (s *BusStore) pollTeamWake(ctx context.Context, agentID string) (PollTeamWa
 		SELECT d.id,d.parent_request_id,d.child_task_id,t.title,t.target_role,r.claim_timeout_seconds,r.deadline_at
 		FROM team_deliveries d JOIN tasks t ON t.id=d.child_task_id
 		JOIN team_requests r ON r.id=d.parent_request_id
-		WHERE d.participant_id=? AND d.state IN ('wake_pending','queued')
+		WHERE d.participant_id=? AND r.owner_id=? AND d.state IN ('wake_pending','queued')
 		ORDER BY d.seq ASC
-	`,agentID)
+	`,agentID,ownerID)
 	if err!=nil{return PollTeamWakeOutput{},err}
 	type wakeRow struct{delivery,parent,task,title,role string;claimTimeout int;deadline string}
 	items:=[]wakeRow{}
