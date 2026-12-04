@@ -24,7 +24,7 @@ func TestBusConnectHonorsCallerContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	_, _, err := bus.connect(ctx)
+	_, _, err := bus.connect(ctx, Client{Name:"test-client",ClientID:"test-client",Role:"commander"})
 	if err == nil { t.Fatal("Bus MCP handshake unexpectedly succeeded against a non-responsive server") }
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Fatalf("Bus MCP handshake ignored caller deadline: elapsed=%s", elapsed)

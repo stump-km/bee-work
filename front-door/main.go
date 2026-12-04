@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -47,6 +48,67 @@ func (a authRT) RoundTrip(r *http.Request) (*http.Response, error) {
 // contextRT binds every HTTP exchange in an MCP session to the caller's
 // operation context. The MCP SDK may create request contexts internally;
 // this wrapper ensures an outer deadline still bounds the handshake.
+type signedActorClaims struct {
+	ClientID string `json:"client_id"`
+	AgentID string `json:"agent_id"`
+	OwnerID string `json:"owner_id"`
+	Role string `json:"role"`
+	Method string `json:"method"`
+	RequestURI string `json:"request_uri"`
+	Timestamp string `json:"timestamp"`
+	Nonce string `json:"nonce"`
+	BodySHA256 string `json:"body_sha256"`
+}
+
+func actorSigningKey(busToken string) []byte {
+	sum:=sha256.Sum256([]byte("bee-work:gate-bus-actor:v1:"+busToken))
+	return sum[:]
+}
+
+type signedActorRT struct {
+	actor Client
+	key []byte
+	base http.RoundTripper
+}
+
+func (a signedActorRT) RoundTrip(req *http.Request) (*http.Response,error) {
+	req=req.Clone(req.Context())
+	var body []byte
+	if req.Body!=nil {
+		var err error
+		body,err=io.ReadAll(io.LimitReader(req.Body,8<<20))
+		_ = req.Body.Close()
+		if err!=nil{return nil,err}
+		if len(body)>=8<<20{return nil,errors.New("Bus request exceeds signed body limit")}
+		req.Body=io.NopCloser(bytes.NewReader(body))
+		req.ContentLength=int64(len(body))
+		req.GetBody=func()(io.ReadCloser,error){return io.NopCloser(bytes.NewReader(body)),nil}
+	}
+	bodyHash:=sha256.Sum256(body)
+	nonce,err:=randomString(18)
+	if err!=nil{return nil,err}
+	clientID:=strings.TrimSpace(a.actor.ClientID)
+	if clientID==""{clientID=a.actor.Name}
+	claims:=signedActorClaims{
+		ClientID:clientID,AgentID:a.actor.AgentID,OwnerID:a.actor.OwnerID,Role:a.actor.Role,
+		Method:req.Method,RequestURI:req.URL.RequestURI(),Timestamp:fmt.Sprintf("%d",time.Now().Unix()),
+		Nonce:nonce,BodySHA256:hex.EncodeToString(bodyHash[:]),
+	}
+	payload,err:=json.Marshal(claims)
+	if err!=nil{return nil,err}
+	mac:=hmac.New(sha256.New,a.key)
+	_,_=mac.Write(payload)
+	req.Header.Set("X-Bee-Actor-Client-ID",claims.ClientID)
+	req.Header.Set("X-Bee-Actor-Agent-ID",claims.AgentID)
+	req.Header.Set("X-Bee-Actor-Owner-ID",claims.OwnerID)
+	req.Header.Set("X-Bee-Actor-Role",claims.Role)
+	req.Header.Set("X-Bee-Actor-Timestamp",claims.Timestamp)
+	req.Header.Set("X-Bee-Actor-Nonce",claims.Nonce)
+	req.Header.Set("X-Bee-Actor-Body-SHA256",claims.BodySHA256)
+	req.Header.Set("X-Bee-Actor-Signature",hex.EncodeToString(mac.Sum(nil)))
+	return a.base.RoundTrip(req)
+}
+
 type contextRT struct {
 	ctx  context.Context
 	base http.RoundTripper
@@ -60,27 +122,19 @@ type Bus struct {
 	url, tok string
 }
 
-// connect creates a FRESH MCP client session for a single call attempt.
-// The gate previously kept one shared session for all clients and all
-// calls: sess() only locked session creation, CallTool/ReadState then
-// used the session concurrently outside the lock, and any error called
-// reset() which closed the shared session — killing every other
-// in-flight call (the fox's bus_state reads dropping mid-stream).
-// The bus is on localhost and traffic is low, so the per-call handshake
-// cost is fine and buys full isolation between calls.
-func (b *Bus) connect(ctx context.Context) (*mcp.ClientSession, *http.Transport, error) {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.ResponseHeaderTimeout = 30 * time.Second
-	c := mcp.NewClient(&mcp.Implementation{Name: "front-door-gate", Version: "1.0.0"}, nil)
-	session, err := c.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint:   b.url,
-		HTTPClient: &http.Client{Transport: authRT{tok: b.tok, base: contextRT{ctx: ctx, base: tr}}},
-	}, nil)
-	if err != nil {
-		tr.CloseIdleConnections()
-		return nil, nil, err
-	}
-	return session, tr, nil
+// connect creates an isolated MCP session and signs every HTTP exchange with
+// the authenticated registry identity. The Bus token is held only by Gate.
+func (b *Bus) connect(ctx context.Context, actor Client) (*mcp.ClientSession,*http.Transport,error) {
+	tr:=http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout=30*time.Second
+	c:=mcp.NewClient(&mcp.Implementation{Name:"front-door-gate",Version:"1.0.0"},nil)
+	base:=authRT{tok:b.tok,base:contextRT{ctx:ctx,base:tr}}
+	signed:=signedActorRT{actor:actor,key:actorSigningKey(b.tok),base:base}
+	session,err:=c.Connect(ctx,&mcp.StreamableClientTransport{
+		Endpoint:b.url,HTTPClient:&http.Client{Transport:signed},
+	},nil)
+	if err!=nil{tr.CloseIdleConnections();return nil,nil,err}
+	return session,tr,nil
 }
 
 func resultText(res *mcp.CallToolResult) string {
@@ -104,76 +158,52 @@ func resultJSON(res *mcp.CallToolResult) string {
 
 // CallTool forwards one tool call to the real bus and returns its
 // structured result as JSON text.
-func (b *Bus) CallTool(ctx context.Context, name string, args map[string]any) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+func (b *Bus) CallToolAs(ctx context.Context, actor Client, name string, args map[string]any) (string,error) {
+	ctx,cancel:=context.WithTimeout(ctx,60*time.Second)
 	defer cancel()
 	var last error
-	for i := 0; i < 2; i++ {
-		cs, tr, err := b.connect(ctx)
-		if err != nil {
-			last = err
-			continue
-		}
-		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	for i:=0;i<2;i++ {
+		cs,tr,err:=b.connect(ctx,actor)
+		if err!=nil{last=err;continue}
+		res,err:=cs.CallTool(ctx,&mcp.CallToolParams{Name:name,Arguments:args})
 		_ = cs.Close()
 		tr.CloseIdleConnections()
-		if err != nil {
-			last = err
-			continue
-		}
-		if res.IsError {
-			return "", fmt.Errorf("bus tool %s: %s", name, resultText(res))
-		}
-		return resultJSON(res), nil
+		if err!=nil{last=err;continue}
+		if res.IsError{return "",fmt.Errorf("bus tool %s: %s",name,resultText(res))}
+		return resultJSON(res),nil
 	}
-	return "", last
+	return "",last
 }
 
-func (b *Bus) ReadState(ctx context.Context) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+func (b *Bus) ReadStateAs(ctx context.Context, actor Client) (string,error) {
+	ctx,cancel:=context.WithTimeout(ctx,30*time.Second)
 	defer cancel()
 	var last error
-	for i := 0; i < 2; i++ {
-		cs, tr, err := b.connect(ctx)
-		if err != nil {
-			last = err
-			continue
-		}
-		r, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "bus://state"})
+	for i:=0;i<2;i++ {
+		cs,tr,err:=b.connect(ctx,actor)
+		if err!=nil{last=err;continue}
+		r,err:=cs.ReadResource(ctx,&mcp.ReadResourceParams{URI:"bus://state"})
 		_ = cs.Close()
 		tr.CloseIdleConnections()
-		if err != nil {
-			last = err
-			continue
-		}
-		if len(r.Contents) == 0 {
-			return "", fmt.Errorf("empty bus://state")
-		}
-		return r.Contents[0].Text, nil
+		if err!=nil{last=err;continue}
+		if len(r.Contents)==0{return "",fmt.Errorf("empty bus://state")}
+		return r.Contents[0].Text,nil
 	}
-	return "", last
+	return "",last
 }
 
-// forward marshals a typed tool input, calls the bus, and unmarshals the
-// bus's structured output into the typed output value.
-func forward[In, Out any](ctx context.Context, b *Bus, name string, in In) (Out, error) {
+// forwardAs marshals a typed tool input and signs the Bus request with the
+// authenticated Front Door client identity.
+func forwardAs[In,Out any](ctx context.Context,b *Bus,actor Client,name string,in In)(Out,error){
 	var out Out
-	raw, err := json.Marshal(in)
-	if err != nil {
-		return out, err
-	}
+	raw,err:=json.Marshal(in)
+	if err!=nil{return out,err}
 	var args map[string]any
-	if err := json.Unmarshal(raw, &args); err != nil {
-		return out, err
-	}
-	res, err := b.CallTool(ctx, name, args)
-	if err != nil {
-		return out, err
-	}
-	if err := json.Unmarshal([]byte(res), &out); err != nil {
-		return out, fmt.Errorf("parse bus %s result: %w", name, err)
-	}
-	return out, nil
+	if err:=json.Unmarshal(raw,&args);err!=nil{return out,err}
+	res,err:=b.CallToolAs(ctx,actor,name,args)
+	if err!=nil{return out,err}
+	if err:=json.Unmarshal([]byte(res),&out);err!=nil{return out,fmt.Errorf("parse bus %s result: %w",name,err)}
+	return out,nil
 }
 
 /* ================= Bus tool schemas (mirror of agent-bus-mcp) ================= */
@@ -2001,7 +2031,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			in.OwnerID = ownerID
 			in.ClientID = clientIDForClient(c)
 			in.CreatedBy = c.Name
-			out, err := forward[PostTaskInput, PostTaskOutput](ctx, b, "post_task", in)
+			out, err := forwardAs[PostTaskInput, PostTaskOutput](ctx, b, c, "post_task", in)
 			return nil, out, err
 		})
 	}
@@ -2014,7 +2044,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			if role == "" || strings.EqualFold(role, "commander") { return nil, ClaimTaskOutput{}, errors.New("client is not bound to a Worker role") }
 			in.Role = role
 			in.AgentID = agentIDForClient(c)
-			out, err := forward[ClaimTaskInput, ClaimTaskOutput](ctx, b, "claim_next_task", in)
+			out, err := forwardAs[ClaimTaskInput, ClaimTaskOutput](ctx, b, c, "claim_next_task", in)
 			return nil, out, err
 		})
 	}
@@ -2024,7 +2054,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Description: "为长时间运行的 in_progress 任务续期租约，防止超时被其他 Agent 回收",
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in HeartbeatTaskInput) (*mcp.CallToolResult, HeartbeatTaskOutput, error) {
 			in.AgentID = agentIDForClient(c)
-			out, err := forward[HeartbeatTaskInput, HeartbeatTaskOutput](ctx, b, "heartbeat_task", in)
+			out, err := forwardAs[HeartbeatTaskInput, HeartbeatTaskOutput](ctx, b, c, "heartbeat_task", in)
 			return nil, out, err
 		})
 	}
@@ -2034,7 +2064,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Description: "提交任务短摘要；如有长正文/大产物，请传入 full_content 与 artifact_key 供下游按需读取",
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in CompleteTaskInput) (*mcp.CallToolResult, CompleteTaskOutput, error) {
 			in.AgentID = agentIDForClient(c)
-			out, err := forward[CompleteTaskInput, CompleteTaskOutput](ctx, b, "complete_task", in)
+			out, err := forwardAs[CompleteTaskInput, CompleteTaskOutput](ctx, b, c, "complete_task", in)
 			return nil, out, err
 		})
 	}
@@ -2049,7 +2079,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			ownerID := ownerIDForClient(c)
 			if ownerID == "" { return nil, CancelTaskOutput{}, errors.New("this client has no bound Owner ID") }
 			in.OwnerID = ownerID
-			out, err := forward[CancelTaskInput, CancelTaskOutput](ctx, b, "cancel_task", in)
+			out, err := forwardAs[CancelTaskInput, CancelTaskOutput](ctx, b, c, "cancel_task", in)
 			return nil, out, err
 		})
 	}
@@ -2069,7 +2099,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 				in.OwnerID = ownerID
 				in.SessionID = ""
 			}
-			out, err := forward[GetArtifactInput, GetArtifactOutput](ctx, b, "get_artifact", in)
+			out, err := forwardAs[GetArtifactInput, GetArtifactOutput](ctx, b, c, "get_artifact", in)
 			return nil, out, err
 		})
 	}
@@ -2082,7 +2112,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			in.OwnerID = ownerIDForClient(c)
 			if in.OwnerID == "*" { in.OwnerID = "" }
 			in.ClientID = clientIDForClient(c)
-			out, err := forward[PingPresenceInput, PingPresenceOutput](ctx, b, "ping_presence", in)
+			out, err := forwardAs[PingPresenceInput, PingPresenceOutput](ctx, b, c, "ping_presence", in)
 			return nil, out, err
 		})
 	}
@@ -2094,7 +2124,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in struct{}) (*mcp.CallToolResult, ChatStateOutput, error) {
 			ownerID := ownerIDForClient(c)
 			if ownerID == "" { return nil, ChatStateOutput{}, errors.New("chat-gateway has no bound Owner ID") }
-			text, err := b.CallTool(ctx, "bus_state", map[string]any{"owner_id": ownerID})
+			text, err := b.CallToolAs(ctx, c, "bus_state", map[string]any{"owner_id": ownerID})
 			if err != nil { return nil, ChatStateOutput{}, err }
 			var snapshot struct { Tasks []Task `json:"tasks"` }
 			if err := json.Unmarshal([]byte(text), &snapshot); err != nil {
@@ -2111,7 +2141,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in BusStateInput) (*mcp.CallToolResult, BusStateOutput, error) {
 			ownerID := ownerIDForClient(c)
 			if ownerID == "" { return nil, BusStateOutput{}, errors.New("this client has no bound Owner ID") }
-			text, err := b.CallTool(ctx, "bus_state", map[string]any{"owner_id": ownerID})
+			text, err := b.CallToolAs(ctx, c, "bus_state", map[string]any{"owner_id": ownerID})
 			if err != nil {
 				return nil, BusStateOutput{}, err
 			}
@@ -2166,7 +2196,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Description: "当前任务队列与可用共享产物键列表（完整产物请调 get_artifact）",
 			MIMEType:    "application/json",
 		}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-			text, err := b.ReadState(ctx)
+			text, err := b.ReadStateAs(ctx,c)
 			if err != nil {
 				return nil, err
 			}
