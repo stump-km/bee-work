@@ -252,7 +252,6 @@ func (s *BusStore) createTeamRequest(ctx context.Context, in CreateTeamRequestIn
 		if in.DeadlineAt != "" {
 			deadline, err := time.Parse(time.RFC3339Nano, in.DeadlineAt)
 			if err != nil { return TeamRequestRecord{}, nil, errors.New("deadline_at must be RFC3339") }
-			if !deadline.After(safeNowUTC()) { return TeamRequestRecord{}, nil, errors.New("deadline_at must be in the future") }
 			in.DeadlineAt = formatUTC(deadline)
 		}
 		if in.ResponsePolicy == "" {
@@ -278,6 +277,10 @@ func (s *BusStore) createTeamRequest(ctx context.Context, in CreateTeamRequestIn
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.currentTime()
+	if in.DeadlineAt != "" {
+		deadline, _ := time.Parse(time.RFC3339Nano,in.DeadlineAt)
+		if !deadline.After(now) { return TeamRequestRecord{},nil,errors.New("deadline_at must be in the future") }
+	}
 	nowStr := formatUTC(now)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -381,7 +384,7 @@ func (s *BusStore) createTeamRequest(ctx context.Context, in CreateTeamRequestIn
 		deliveries = append(deliveries, TeamDeliveryRecord{
 			ID: deliveryID, ParentRequestID: parentID, ParticipantID: recipient.AgentID,
 			RoleSnapshot: recipient.Role, ChildTaskID: taskID, State: initialState,
-			ResultRef: artifactKey, WakeRequestedAt: wakeRequestedAt, WakeDeadlineAt: wakeDeadlineAt,
+			WakeRequestedAt: wakeRequestedAt, WakeDeadlineAt: wakeDeadlineAt,
 			CreatedAt: nowStr, UpdatedAt: nowStr,
 		})
 	}
@@ -550,4 +553,64 @@ func (s *BusStore) teamStatus(ctx context.Context, ownerID, clientID, sessionID,
 	if err:=rows.Err();err!=nil{return TeamStatusOutput{},err}
 	out.Request=&parent
 	return out,nil
+}
+
+func teamCommandFingerprint(in TeamCommandInput) (string,error) {
+	ids:=append([]string(nil),in.RecipientAgentIDs...)
+	roles:=append([]string(nil),in.TargetRoles...)
+	for i:=range ids { ids[i]=strings.TrimSpace(ids[i]) }
+	for i:=range roles { roles[i]=strings.ToLower(strings.TrimSpace(roles[i])) }
+	sort.Strings(ids); sort.Strings(roles)
+	canonical:=struct{
+		Instruction string `json:"instruction"`
+		DispatchMode string `json:"dispatch_mode"`
+		RecipientAgentIDs []string `json:"recipient_agent_ids"`
+		TargetRoles []string `json:"target_roles"`
+		IncludeOffline bool `json:"include_offline"`
+		CoordinatorID string `json:"coordinator_id"`
+		WakeTimeoutSeconds int `json:"wake_timeout_seconds"`
+		ClaimTimeoutSeconds int `json:"claim_timeout_seconds"`
+		RunTimeoutSeconds int `json:"run_timeout_seconds"`
+		DeadlineAt string `json:"deadline_at"`
+		SuccessPolicy string `json:"success_policy"`
+		Quorum int `json:"quorum"`
+		RequireSynthesis bool `json:"require_synthesis"`
+	}{
+		Instruction:strings.TrimSpace(in.Instruction),DispatchMode:strings.ToLower(strings.TrimSpace(in.DispatchMode)),
+		RecipientAgentIDs:ids,TargetRoles:roles,IncludeOffline:in.IncludeOffline,CoordinatorID:strings.TrimSpace(in.CoordinatorID),
+		WakeTimeoutSeconds:in.WakeTimeoutSeconds,ClaimTimeoutSeconds:in.ClaimTimeoutSeconds,RunTimeoutSeconds:in.RunTimeoutSeconds,
+		DeadlineAt:strings.TrimSpace(in.DeadlineAt),SuccessPolicy:strings.ToLower(strings.TrimSpace(in.SuccessPolicy)),
+		Quorum:in.Quorum,RequireSynthesis:in.RequireSynthesis,
+	}
+	data,err:=json.Marshal(canonical);if err!=nil{return "",err}
+	hash:=sha256.Sum256(data)
+	return hex.EncodeToString(hash[:]),nil
+}
+
+func loadTeamRequestForCommandTx(ctx context.Context, tx *sql.Tx, requestID string) (TeamRequestRecord,[]TeamDeliveryRecord,error) {
+	var p TeamRequestRecord
+	var audience string
+	var requireSynthesis int
+	err:=tx.QueryRowContext(ctx,`
+		SELECT id,owner_id,client_id,session_id,instruction,dispatch_mode,audience_snapshot,coordinator_id,response_policy,
+		       idempotency_key,wake_timeout_seconds,claim_timeout_seconds,run_timeout_seconds,deadline_at,success_policy,quorum,require_synthesis,
+		       status,created_by,created_at,updated_at
+		FROM team_requests WHERE id=?
+	`,requestID).Scan(&p.ID,&p.OwnerID,&p.ClientID,&p.SessionID,&p.Instruction,&p.DispatchMode,&audience,&p.CoordinatorID,&p.ResponsePolicy,
+		&p.IdempotencyKey,&p.WakeTimeoutSeconds,&p.ClaimTimeoutSeconds,&p.RunTimeoutSeconds,&p.DeadlineAt,&p.SuccessPolicy,&p.Quorum,&requireSynthesis,
+		&p.Status,&p.CreatedBy,&p.CreatedAt,&p.UpdatedAt)
+	if err!=nil{return TeamRequestRecord{},nil,err}
+	p.RequireSynthesis=requireSynthesis!=0
+	if err:=json.Unmarshal([]byte(audience),&p.AudienceSnapshot);err!=nil{return TeamRequestRecord{},nil,err}
+	rows,err:=tx.QueryContext(ctx,`SELECT id,parent_request_id,participant_id,role_snapshot,child_task_id,state,result_ref,wake_requested_at,wake_deadline_at,woken_at,claim_deadline_at,claimed_at,run_deadline_at,started_at,completed_at,failure_stage,last_error,created_at,updated_at FROM team_deliveries WHERE parent_request_id=? ORDER BY seq ASC`,requestID)
+	if err!=nil{return TeamRequestRecord{},nil,err}
+	defer rows.Close()
+	deliveries:=make([]TeamDeliveryRecord,0)
+	for rows.Next(){
+		var d TeamDeliveryRecord
+		if err:=rows.Scan(&d.ID,&d.ParentRequestID,&d.ParticipantID,&d.RoleSnapshot,&d.ChildTaskID,&d.State,&d.ResultRef,&d.WakeRequestedAt,&d.WakeDeadlineAt,&d.WokenAt,&d.ClaimDeadlineAt,&d.ClaimedAt,&d.RunDeadlineAt,&d.StartedAt,&d.CompletedAt,&d.FailureStage,&d.LastError,&d.CreatedAt,&d.UpdatedAt);err!=nil{return TeamRequestRecord{},nil,err}
+		deliveries=append(deliveries,d)
+	}
+	if err:=rows.Err();err!=nil{return TeamRequestRecord{},nil,err}
+	return p,deliveries,nil
 }
