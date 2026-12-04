@@ -829,7 +829,7 @@ func buildServer(store *BusStore) *mcp.Server {
 				return nil, HeartbeatTaskOutput{}, errors.New("claim_generation is required after the first claim attempt")
 			}
 		}
-		now := time.Now().UTC()
+		now := store.currentTime()
 		leaseExp := formatUTC(now.Add(store.leaseTTL))
 		nowStr := formatUTC(now)
 
@@ -884,7 +884,7 @@ func buildServer(store *BusStore) *mcp.Server {
 				return nil, CompleteTaskOutput{}, errors.New("claim_generation is required after the first claim attempt")
 			}
 		}
-		now := time.Now().UTC()
+		now := store.currentTime()
 		nowStr := formatUTC(now)
 		idempotencyKey := fmt.Sprintf("%s:%d:complete", taskID, generationToken)
 		var receiptActor, receiptStatus, receiptArtifact string
@@ -1010,7 +1010,7 @@ func buildServer(store *BusStore) *mcp.Server {
 		store.mu.Lock()
 		defer store.mu.Unlock()
 
-		now := time.Now().UTC()
+		now := store.currentTime()
 		if err := store.touchPresenceLocked(ctx, agentID, strings.TrimSpace(in.Role), strings.TrimSpace(in.Note), now); err != nil {
 			return nil, PingPresenceOutput{}, err
 		}
