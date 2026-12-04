@@ -42,6 +42,21 @@ claimed, heartbeated and reviewed.
   a Claude worker process exists — routing to it simply reports that
   no worker claimed the task.
 
+## Developer quick start (P0)
+
+Requirements: install the Go toolchains specified by the three module `go.mod` files, Python 3.12+, and Make.
+
+```sh
+git clone https://github.com/stump-km/bee-work.git
+cd bee-work
+make install-python
+make check
+```
+
+`make check` runs Go formatting validation, tests, vet, builds all three Go modules, and compiles the Python worker. The same checks run in GitHub Actions. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for the validation contract and runtime-secret rules.
+
+This is the P0 build baseline, not yet a one-command deployment. Do not start the Bus HTTP listener without setting `MCP_BUS_TOKEN` (or `--token`); unauthenticated HTTP startup is rejected. Runtime databases and credentials must be stored outside the source tree.
+
 ## Governance (mode 乙+)
 
 Every task has a coordinator and a specialty registry. The specialty
