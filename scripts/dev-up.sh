@@ -33,7 +33,7 @@ WEB_CODE="$(tr -d '\r\n' < "$DATA_DIR/web-code")"
 if [[ ! -f "$DATA_DIR/local-owner.token" ]]; then
   (cd "$ROOT/front-door" && go run . gatectl add local-owner \
     --role commander \
-    --tools post_task,bus_state,get_artifact \
+    --tools post_task,chat_state,get_artifact \
     --resources bus://state \
     --registry "$DATA_DIR/clients.json" \
     --token-dir "$DATA_DIR")
