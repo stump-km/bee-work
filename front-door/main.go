@@ -15,6 +15,7 @@ import (
 	"html"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -1094,14 +1095,32 @@ func (g *Gate) handleAuthServerMetadata(w http.ResponseWriter, r *http.Request) 
 }
 
 func validRedirectURI(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Fragment != "" {
+	if raw == "" || strings.TrimSpace(raw) != raw || strings.Contains(raw, "#") || strings.Contains(raw, "\\") || strings.ContainsAny(raw, "\r\n\t") {
 		return false
 	}
-	if u.Scheme == "http" || u.Scheme == "https" {
-		return u.Host != ""
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Fragment != "" || u.User != nil {
+		return false
 	}
-	return true // native-app custom schemes etc.
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+		return u.Host != "" && u.Hostname() != ""
+	case "http":
+		// Plain HTTP is permitted only for native-app loopback redirects.
+		// Public HTTP endpoints can expose authorization codes in transit.
+		host := strings.Trim(u.Hostname(), "[]")
+		if strings.EqualFold(host, "localhost") {
+			return true
+		}
+		ip := net.ParseIP(host)
+		return ip != nil && ip.IsLoopback()
+	case "javascript", "data", "file", "vbscript", "blob", "about", "ftp", "mailto", "tel", "urn", "ws", "wss":
+		return false
+	default:
+		// Non-standard schemes are reserved for native-app callbacks.
+		return u.Opaque == "" && (u.Path != "" || u.Host != "")
+	}
 }
 
 func (g *Gate) handleRegister(w http.ResponseWriter, r *http.Request) {
