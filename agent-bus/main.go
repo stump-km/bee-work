@@ -463,9 +463,6 @@ func (s *BusStore) listOwnerPresenceLocked(ctx context.Context, now time.Time, o
 		WHERE (? != '' AND p.owner_id=?) OR (? = '' AND ? != '' AND p.client_id=?)
 		ORDER BY p.agent_id ASC, p.last_seen DESC
 	`
-	rows, err := s.db.QueryContext(ctx, query, ownerID, ownerID, ownerID, clientID, clientID)
-	if err != nil { return nil, err }
-	defer rows.Close()
 	busy := make(map[string]bool)
 	busyRows, err := s.db.QueryContext(ctx, `
 		SELECT DISTINCT claimed_by FROM tasks
@@ -480,6 +477,9 @@ func (s *BusStore) listOwnerPresenceLocked(ctx context.Context, now time.Time, o
 	}
 	if err := busyRows.Err(); err != nil { _ = busyRows.Close(); return nil, err }
 	_ = busyRows.Close()
+	rows, err := s.db.QueryContext(ctx, query, ownerID, ownerID, ownerID, clientID, clientID)
+	if err != nil { return nil, err }
+	defer rows.Close()
 	out := make([]AgentPresence, 0)
 	seen := make(map[string]bool)
 	for rows.Next() {
