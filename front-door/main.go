@@ -367,6 +367,15 @@ func hashToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// secureHashEqual compares fixed-format token digests without early-exit
+// byte comparison. Hash lengths are public and fixed by hashToken.
+func secureHashEqual(stored, candidate string) bool {
+	if len(stored) != len(candidate) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(strings.ToLower(stored)), []byte(strings.ToLower(candidate))) == 1
+}
+
 func (s *RegistryStore) Load() (Registry, error) {
 	var reg Registry
 	data, err := os.ReadFile(s.path)
@@ -772,7 +781,7 @@ func (s *OAuthStore) GetRequest(id string) (AuthRequest, bool) {
 	defer s.mu.Unlock()
 	h := hashToken(id)
 	for _, r := range s.data.Requests {
-		if r.IDHash == h && !r.Used && time.Now().Before(r.ExpiresAt) {
+		if secureHashEqual(r.IDHash, h) && !r.Used && time.Now().Before(r.ExpiresAt) {
 			return r, true
 		}
 	}
@@ -807,7 +816,7 @@ func (s *OAuthStore) BindAndCode(id, boundClient string) (string, AuthRequest, e
 	h := hashToken(id)
 	var req *AuthRequest
 	for i := range s.data.Requests {
-		if s.data.Requests[i].IDHash == h && !s.data.Requests[i].Used && time.Now().Before(s.data.Requests[i].ExpiresAt) {
+		if secureHashEqual(s.data.Requests[i].IDHash, h) && !s.data.Requests[i].Used && time.Now().Before(s.data.Requests[i].ExpiresAt) {
 			req = &s.data.Requests[i]
 			break
 		}
@@ -900,7 +909,7 @@ func (s *OAuthStore) ExchangeCode(clientID, clientSecret, code, redirectURI, ver
 	h := hashToken(code)
 	var ac *AuthCode
 	for i := range s.data.Codes {
-		if s.data.Codes[i].Hash == h {
+		if secureHashEqual(s.data.Codes[i].Hash, h) {
 			ac = &s.data.Codes[i]
 			break
 		}
@@ -948,7 +957,7 @@ func (s *OAuthStore) Refresh(clientID, clientSecret, refreshToken string) (acces
 	h := hashToken(refreshToken)
 	var old *TokenRecord
 	for i := range s.data.Tokens {
-		if s.data.Tokens[i].RefreshHash == h {
+		if secureHashEqual(s.data.Tokens[i].RefreshHash, h) {
 			old = &s.data.Tokens[i]
 			break
 		}
@@ -985,7 +994,7 @@ func (s *OAuthStore) ResolveAccess(token string) (string, bool) {
 	h := hashToken(token)
 	now := time.Now()
 	for _, t := range s.data.Tokens {
-		if t.AccessHash != h || t.Revoked || now.After(t.AccessExpiresAt) {
+		if !secureHashEqual(t.AccessHash, h) || t.Revoked || now.After(t.AccessExpiresAt) {
 			continue
 		}
 		client := s.findClientLocked(t.OAuthClientID)
@@ -1018,7 +1027,7 @@ func (s *OAuthStore) RevokeToken(clientID, clientSecret, token string) error {
 	h := hashToken(token)
 	for i := range s.data.Tokens {
 		rec := &s.data.Tokens[i]
-		if rec.AccessHash != h && rec.RefreshHash != h {
+		if !secureHashEqual(rec.AccessHash, h) && !secureHashEqual(rec.RefreshHash, h) {
 			continue
 		}
 		if rec.OAuthClientID != clientID || rec.Revoked {
