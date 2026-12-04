@@ -76,7 +76,7 @@ jobs:
           (cd /tmp/bee-work-base/agent-bus && go test -run '^$' -bench '^BenchmarkSnapshotForIdentity$' -benchmem -benchtime=3x -count=5) | tee /tmp/base-bench.txt
           (cd agent-bus && go test -run '^$' -bench '^BenchmarkSnapshotForIdentity$' -benchmem -benchtime=3x -count=5) | tee /tmp/head-bench.txt
           base_ns="$(grep '^BenchmarkSnapshotForIdentity-' /tmp/base-bench.txt | awk '{print $3}' | sort -n | sed -n '3p')"
-          head_ns="$(grep '^BenchmarkSnapshotForIdentity-' /tmp/head-bench.txt | awk '{print $(NF-2)}' | sort -n | sed -n '3p')"
+          head_ns="$(grep '^BenchmarkSnapshotForIdentity-' /tmp/head-bench.txt | awk '{print $3}' | sort -n | sed -n '3p')"
           if [ -z "$base_ns" ] || [ -z "$head_ns" ]; then
             echo "Could not extract benchmark medians"
             exit 1
