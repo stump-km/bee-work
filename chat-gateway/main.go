@@ -115,7 +115,8 @@ func (b *Bus) CallTool(ctx context.Context, name string, args map[string]any) (s
 }
 
 func (b *Bus) ReadState(ctx context.Context) (string, error) {
-	return b.CallTool(ctx, "bus_state", map[string]any{"client_id": "chat-gateway"})
+	// Front Door derives Owner scope from this service's registry identity.
+	return b.CallTool(ctx, "chat_state", map[string]any{})
 }
 
 /* ============ 2. 与 bus 真实格式对应的类型与解析 ============ */
@@ -600,15 +601,15 @@ m.addEventListener('keydown',e=>{if(e.key==='Enter')send()});
 /* ============ 7. main ============ */
 
 func main() {
-	busURL, busTok, webCode := os.Getenv("BUS_URL"), os.Getenv("BUS_TOKEN"), os.Getenv("WEB_CODE")
-	if busURL == "" || busTok == "" {
-		log.Fatal("BUS_URL 和 BUS_TOKEN 必须设置")
+	gateURL, gateToken, webCode := os.Getenv("GATE_URL"), os.Getenv("GATE_TOKEN"), os.Getenv("WEB_CODE")
+	if gateURL == "" || gateToken == "" {
+		log.Fatal("GATE_URL 和 GATE_TOKEN 必须设置；Chat Gateway 必须通过 Front Door 访问 Bus")
 	}
 	if webCode == "" {
 		log.Fatal("WEB_CODE 必须设置（为空会导致任何人都能登录）")
 	}
 
-	bus := &Bus{url: busURL, tok: busTok}
+	bus := &Bus{url: gateURL, tok: gateToken}
 	hub := NewHub(bus)
 	g := &Gateway{bus: bus, hub: hub, hist: map[string][]Turn{}, jobs: map[string]*Job{}, running: map[string]int{}}
 	go hub.Run(context.Background())
