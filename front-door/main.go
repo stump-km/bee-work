@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -531,11 +532,25 @@ func NewAudit(path string) (*Audit, error) {
 	return &Audit{out: io.MultiWriter(f, os.Stdout)}, nil
 }
 
+func safeAuditField(value string) string {
+	var b strings.Builder
+	for _, r := range value {
+		if b.Len() >= 256 { break }
+		if unicode.IsControl(r) {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func (a *Audit) Log(client, method, tool, path string, status int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	fmt.Fprintf(a.out, "%s client=%s method=%s tool=%s path=%s status=%d\n",
-		time.Now().UTC().Format(time.RFC3339), client, method, tool, path, status)
+		time.Now().UTC().Format(time.RFC3339), safeAuditField(client), safeAuditField(method),
+		safeAuditField(tool), safeAuditField(path), status)
 }
 
 /* ================= OAuth 2.1 authorization server =================
