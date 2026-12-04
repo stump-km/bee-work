@@ -641,6 +641,9 @@ func buildServer(store *BusStore) *mcp.Server {
 		store.mu.Lock()
 		defer store.mu.Unlock()
 
+		if in.ClaimGeneration <= 0 {
+			return nil, HeartbeatTaskOutput{}, errors.New("claim_generation is required")
+		}
 		now := time.Now().UTC()
 		leaseExp := formatUTC(now.Add(store.leaseTTL))
 		nowStr := formatUTC(now)
@@ -649,7 +652,8 @@ func buildServer(store *BusStore) *mcp.Server {
 			UPDATE tasks
 			SET lease_expires = ?, updated_at = ?
 			WHERE id = ? AND status = 'in_progress' AND claimed_by = ?
-		`, leaseExp, nowStr, taskID, agentID)
+			  AND claim_generation = ? AND lease_expires > ?
+		`, leaseExp, nowStr, taskID, agentID, in.ClaimGeneration, nowStr)
 		if err != nil {
 			return nil, HeartbeatTaskOutput{}, err
 		}
@@ -684,105 +688,58 @@ func buildServer(store *BusStore) *mcp.Server {
 		store.mu.Lock()
 		defer store.mu.Unlock()
 
-		var existingArtifactKey, statusNow, claimedNow string
-		err := store.db.QueryRowContext(ctx, `
-			SELECT artifact_key, status, claimed_by FROM tasks WHERE id = ?
-		`, taskID).Scan(&existingArtifactKey, &statusNow, &claimedNow)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, CompleteTaskOutput{}, fmt.Errorf("task %q not found", taskID)
+		if in.ClaimGeneration <= 0 {
+			return nil, CompleteTaskOutput{}, errors.New("claim_generation is required")
 		}
-		if err != nil {
-			return nil, CompleteTaskOutput{}, err
+		now := time.Now().UTC()
+		nowStr := formatUTC(now)
+		var existingArtifactKey, statusNow, claimedNow, leaseExpires string
+		var generation int64
+		err := store.db.QueryRowContext(ctx, `SELECT artifact_key, status, claimed_by, claim_generation, lease_expires FROM tasks WHERE id = ?`, taskID).Scan(&existingArtifactKey, &statusNow, &claimedNow, &generation, &leaseExpires)
+		if errors.Is(err, sql.ErrNoRows) { return nil, CompleteTaskOutput{}, fmt.Errorf("task %q not found", taskID) }
+		if err != nil { return nil, CompleteTaskOutput{}, err }
+		if statusNow != "in_progress" || claimedNow != agentID || generation != in.ClaimGeneration {
+			return nil, CompleteTaskOutput{}, fmt.Errorf("stale claim rejected for task %q (owner=%q generation=%d)", taskID, claimedNow, generation)
 		}
-
-		if statusNow == "in_progress" && claimedNow != "" && claimedNow != agentID {
-			return nil, CompleteTaskOutput{}, fmt.Errorf("task %q is currently claimed by %q", taskID, claimedNow)
+		if leaseExpires == "" || leaseExpires <= nowStr {
+			return nil, CompleteTaskOutput{}, fmt.Errorf("lease expired for task %q; claim cannot be completed", taskID)
 		}
-
-		// Gap 4 (wave-1, plan A1): reject empty completions server-side.
-		// A non-failed completion must carry a real summary, and when an
-		// artifact key applies (given or preset on the task) it must carry
-		// real content; with no artifact at all the summary must be at
-		// least 20 characters. A rejection leaves the task untouched
-		// (still in_progress under its lease) and records one
-		// empty-completion strike against the agent. Honest failures
-		// (failed=true) are exempt — a failure report is not a fake done.
+		if in.Failed && strings.TrimSpace(in.Summary) == "" {
+			return nil, CompleteTaskOutput{}, errors.New("failed completion requires a non-empty failure reason in summary")
+		}
 		if !in.Failed {
 			summaryTrim := strings.TrimSpace(in.Summary)
 			effKey := strings.TrimSpace(in.ArtifactKey)
-			if effKey == "" {
-				effKey = strings.TrimSpace(existingArtifactKey)
-			}
+			if effKey == "" { effKey = strings.TrimSpace(existingArtifactKey) }
 			rejectReason := ""
 			switch {
-			case summaryTrim == "":
-				rejectReason = "summary is empty"
-			case effKey != "" && strings.TrimSpace(in.FullContent) == "":
-				rejectReason = fmt.Sprintf("artifact_key %q applies but full_content is empty", effKey)
-			case effKey == "" && len([]rune(summaryTrim)) < 20:
-				rejectReason = "no artifact and summary shorter than 20 characters"
+			case summaryTrim == "": rejectReason = "summary is empty"
+			case effKey != "" && strings.TrimSpace(in.FullContent) == "": rejectReason = fmt.Sprintf("artifact_key %q applies but full_content is empty", effKey)
+			case effKey == "" && len([]rune(summaryTrim)) < 20: rejectReason = "no artifact and summary shorter than 20 characters"
 			}
 			if rejectReason != "" {
-				nowT := time.Now().UTC()
-				_, _ = store.db.ExecContext(ctx, `
-					INSERT INTO agents (agent_id, role, note, last_seen, empty_strikes) VALUES (?, '', '', ?, 1)
-					ON CONFLICT(agent_id) DO UPDATE SET
-						empty_strikes = agents.empty_strikes + 1,
-						last_seen = excluded.last_seen
-				`, agentID, formatUTC(nowT))
-				return nil, CompleteTaskOutput{}, fmt.Errorf("completion rejected (empty completion: %s) — task %s stays in_progress; resubmit with a real summary and/or artifact content", rejectReason, taskID)
+				_, _ = store.db.ExecContext(ctx, `INSERT INTO agents (agent_id, role, note, last_seen, empty_strikes) VALUES (?, '', '', ?, 1) ON CONFLICT(agent_id) DO UPDATE SET empty_strikes=agents.empty_strikes+1,last_seen=excluded.last_seen`, agentID, nowStr)
+				return nil, CompleteTaskOutput{}, fmt.Errorf("completion rejected (empty completion: %s); task %s remains in_progress", rejectReason, taskID)
 			}
 		}
-
 		status := "completed"
-		if in.Failed {
-			status = "failed"
-		}
-
+		if in.Failed { status = "failed" }
 		artKey := strings.TrimSpace(in.ArtifactKey)
-		if artKey == "" {
-			artKey = existingArtifactKey
-		}
-
-		nowStr := formatUTC(time.Now())
-
+		if artKey == "" { artKey = existingArtifactKey }
 		tx, err := store.db.BeginTx(ctx, nil)
-		if err != nil {
-			return nil, CompleteTaskOutput{}, err
-		}
+		if err != nil { return nil, CompleteTaskOutput{}, err }
 		defer func() { _ = tx.Rollback() }()
-
-		_, err = tx.ExecContext(ctx, `
-			UPDATE tasks
-			SET status = ?,
-			    claimed_by = ?,
-			    summary = ?,
-			    artifact_key = ?,
-			    lease_expires = '',
-			    updated_at = ?
-			WHERE id = ?
-		`, status, agentID, in.Summary, artKey, nowStr, taskID)
-		if err != nil {
-			return nil, CompleteTaskOutput{}, err
-		}
-
+		res, err := tx.ExecContext(ctx, `UPDATE tasks SET status=?, claimed_by=?, summary=?, artifact_key=?, lease_expires='', last_error=?, updated_at=? WHERE id=? AND status='in_progress' AND claimed_by=? AND claim_generation=? AND lease_expires > ?`, status, agentID, in.Summary, artKey, map[bool]string{true: strings.TrimSpace(in.Summary)}[in.Failed], nowStr, taskID, agentID, in.ClaimGeneration, nowStr)
+		if err != nil { return nil, CompleteTaskOutput{}, err }
+		n, err := res.RowsAffected()
+		if err != nil { return nil, CompleteTaskOutput{}, err }
+		if n != 1 { return nil, CompleteTaskOutput{}, fmt.Errorf("claim became stale before completion for task %q", taskID) }
 		if artKey != "" && in.FullContent != "" {
-			_, err = tx.ExecContext(ctx, `
-				INSERT INTO artifacts (artifact_key, content, updated_at)
-				VALUES (?, ?, ?)
-				ON CONFLICT(artifact_key) DO UPDATE SET
-					content = excluded.content,
-					updated_at = excluded.updated_at
-			`, artKey, in.FullContent, nowStr)
-			if err != nil {
-				return nil, CompleteTaskOutput{}, err
-			}
+			_, err = tx.ExecContext(ctx, `INSERT INTO artifacts (artifact_key, content, updated_at) VALUES (?, ?, ?) ON CONFLICT(artifact_key) DO UPDATE SET content=excluded.content,updated_at=excluded.updated_at`, artKey, in.FullContent, nowStr)
+			if err != nil { return nil, CompleteTaskOutput{}, err }
 		}
-
-		if err := tx.Commit(); err != nil {
-			return nil, CompleteTaskOutput{}, err
-		}
-
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,claim_generation,occurred_at,details) VALUES(?,?,?,?,?,?)`, taskID, status, agentID, in.ClaimGeneration, nowStr, strings.TrimSpace(in.Summary)); err != nil { return nil, CompleteTaskOutput{}, err }
+		if err := tx.Commit(); err != nil { return nil, CompleteTaskOutput{}, err }
 		// Completing a task is also proof of life.
 		_ = store.touchPresenceLocked(ctx, agentID, "", "", time.Now().UTC())
 
