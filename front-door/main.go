@@ -1356,6 +1356,10 @@ func (g *Gate) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, http.StatusUnauthorized, "invalid_client", "client authentication required")
 		return
 	}
+	if strings.TrimSpace(r.Form.Get("token")) == "" {
+		oauthError(w, http.StatusBadRequest, "invalid_request", "token is required")
+		return
+	}
 	if err := g.oauth.RevokeToken(clientID, clientSecret, r.Form.Get("token")); err != nil {
 		status := http.StatusUnauthorized
 		if err.Error() != "invalid_client" {
