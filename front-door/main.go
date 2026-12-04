@@ -549,12 +549,54 @@ func safeAuditField(value string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func (a *Audit) Log(client, method, tool, path string, status int) {
+type AuditEvent struct {
+	EventID          string `json:"event_id"`
+	EventType        string `json:"event_type"`
+	OccurredAt       string `json:"occurred_at"`
+	ActorClientID    string `json:"actor_client_id"`
+	ActorAgentID     string `json:"actor_agent_id"`
+	OwnerID          string `json:"owner_id"`
+	SessionID        string `json:"session_id"`
+	TaskID           string `json:"task_id"`
+	ParentRequestID  string `json:"parent_request_id"`
+	ArtifactKey      string `json:"artifact_key"`
+	Decision         string `json:"decision"`
+	ReasonCode       string `json:"reason_code"`
+	RequestID        string `json:"request_id"`
+	Method           string `json:"method"`
+	Tool             string `json:"tool"`
+	Path             string `json:"path"`
+	Status           int    `json:"status"`
+}
+
+func (a *Audit) Record(event AuditEvent) {
+	if a == nil || a.out == nil { return }
+	if event.EventID == "" {
+		if id, err := randomString(18); err == nil { event.EventID = id } else { event.EventID = fmt.Sprintf("event-%d", time.Now().UnixNano()) }
+	}
+	if event.EventType == "" { event.EventType = "front_door_request" }
+	if event.OccurredAt == "" { event.OccurredAt = time.Now().UTC().Format(time.RFC3339Nano) }
+	if event.Decision == "" {
+		if event.Status >= 400 { event.Decision = "deny" } else { event.Decision = "allow" }
+	}
+	data, err := json.Marshal(event)
+	if err != nil { return }
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	fmt.Fprintf(a.out, "%s client=%s method=%s tool=%s path=%s status=%d\n",
-		time.Now().UTC().Format(time.RFC3339), safeAuditField(client), safeAuditField(method),
-		safeAuditField(tool), safeAuditField(path), status)
+	_, _ = fmt.Fprintln(a.out, string(data))
+}
+
+// Log remains as a compatibility wrapper for callers that only have
+// categorical metadata. New request middleware should use Record.
+func (a *Audit) Log(client, method, tool, path string, status int) {
+	reason := ""
+	if status >= 400 { reason = "REQUEST_REJECTED" }
+	decision := "allow"
+	if status >= 400 { decision = "deny" }
+	a.Record(AuditEvent{
+		ActorClientID: client, Method: method, Tool: tool, Path: path,
+		Status: status, Decision: decision, ReasonCode: reason,
+	})
 }
 
 /* ================= OAuth 2.1 authorization server =================
