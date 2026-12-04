@@ -948,9 +948,6 @@ func (s *OAuthStore) ResolveAccess(token string) (string, bool) {
 // existence disclosure. Revoking either member of a rotated access/refresh
 // pair invalidates the whole record.
 func (s *OAuthStore) RevokeToken(clientID, clientSecret, token string) error {
-	if strings.TrimSpace(token) == "" {
-		return nil
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	client := s.findClientLocked(clientID)
@@ -959,6 +956,9 @@ func (s *OAuthStore) RevokeToken(clientID, clientSecret, token string) error {
 	}
 	if !s.checkClientSecretLocked(client, clientSecret) {
 		return errors.New("invalid_client")
+	}
+	if strings.TrimSpace(token) == "" {
+		return nil
 	}
 	h := hashToken(token)
 	for i := range s.data.Tokens {
