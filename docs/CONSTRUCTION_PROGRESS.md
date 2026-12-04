@@ -35,7 +35,7 @@ This file tracks implementation against the bee-work construction handbook. A ph
 - Added completion fault injection at the final idempotency-receipt write; task state, artifact, completion event, and receipt are verified to roll back atomically.
 - Changed persisted lease timestamps to fixed-width UTC nanosecond precision because SQLite compares them lexically; existing lease values are normalized on database open. Tests cover subsecond ordering and legacy timestamp normalization.
 
-**Remaining P1 work:** explicit operating-system clock-jump behavior tests (fixed-width formatting does not make wall-clock jumps monotonic) and a final cancellation-state policy.
+**Remaining P1 work:** final cancellation-state policy. Clock-jump behavior is now explicitly tested: backward steps cannot shorten a lease, while forward steps may cause early reclaim but generation fencing prevents stale completion. This is not a substitute for synchronized clocks across hosts.
 
 ## P2 — Identity, authorization, and resource isolation
 
