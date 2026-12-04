@@ -1691,6 +1691,17 @@ func (g *Gate) pathAuthAudit(next http.Handler) http.Handler {
 
 /* ================= MCP facade (per-client filtered server) ================= */
 
+func ownerIDForClient(c Client) string {
+    if id := strings.TrimSpace(c.OwnerID); id != "" { return id }
+    if strings.EqualFold(strings.TrimSpace(c.Role), "commander") { return strings.TrimSpace(c.Name) }
+    return ""
+}
+
+func agentIDForClient(c Client) string {
+    if id := strings.TrimSpace(c.AgentID); id != "" { return id }
+    return strings.TrimSpace(c.Name)
+}
+
 func (g *Gate) buildServer(c Client) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "universal-front-door",
@@ -1703,6 +1714,11 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Name:        "post_task",
 			Description: "向共享总线派发一个交给特定角色 Agent 处理的任务",
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in PostTaskInput) (*mcp.CallToolResult, PostTaskOutput, error) {
+			ownerID := ownerIDForClient(c)
+			if ownerID == "" { return nil, PostTaskOutput{}, errors.New("this client has no bound Owner ID") }
+			in.OwnerID = ownerID
+			in.ClientID = c.Name
+			in.CreatedBy = c.Name
 			out, err := forward[PostTaskInput, PostTaskOutput](ctx, b, "post_task", in)
 			return nil, out, err
 		})
@@ -1712,6 +1728,10 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Name:        "claim_next_task",
 			Description: "按角色原子认领最早一条 pending 任务（会自动回收超时未续约的卡死任务）",
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in ClaimTaskInput) (*mcp.CallToolResult, ClaimTaskOutput, error) {
+			role := strings.TrimSpace(c.Role)
+			if role == "" || strings.EqualFold(role, "commander") { return nil, ClaimTaskOutput{}, errors.New("client is not bound to a Worker role") }
+			in.Role = role
+			in.AgentID = agentIDForClient(c)
 			out, err := forward[ClaimTaskInput, ClaimTaskOutput](ctx, b, "claim_next_task", in)
 			return nil, out, err
 		})
@@ -1721,6 +1741,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Name:        "heartbeat_task",
 			Description: "为长时间运行的 in_progress 任务续期租约，防止超时被其他 Agent 回收",
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in HeartbeatTaskInput) (*mcp.CallToolResult, HeartbeatTaskOutput, error) {
+			in.AgentID = agentIDForClient(c)
 			out, err := forward[HeartbeatTaskInput, HeartbeatTaskOutput](ctx, b, "heartbeat_task", in)
 			return nil, out, err
 		})
@@ -1730,6 +1751,7 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Name:        "complete_task",
 			Description: "提交任务短摘要；如有长正文/大产物，请传入 full_content 与 artifact_key 供下游按需读取",
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in CompleteTaskInput) (*mcp.CallToolResult, CompleteTaskOutput, error) {
+			in.AgentID = agentIDForClient(c)
 			out, err := forward[CompleteTaskInput, CompleteTaskOutput](ctx, b, "complete_task", in)
 			return nil, out, err
 		})
@@ -1739,6 +1761,10 @@ func (g *Gate) buildServer(c Client) *mcp.Server {
 			Name:        "get_artifact",
 			Description: "按 artifact_key 读取上游 Agent 写入的完整共享产物内容",
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in GetArtifactInput) (*mcp.CallToolResult, GetArtifactOutput, error) {
+			ownerID := ownerIDForClient(c)
+			if ownerID == "" { return nil, GetArtifactOutput{}, errors.New("this client has no bound Owner ID") }
+			in.OwnerID = ownerID
+			in.SessionID = ""
 			out, err := forward[GetArtifactInput, GetArtifactOutput](ctx, b, "get_artifact", in)
 			return nil, out, err
 		})
