@@ -53,6 +53,36 @@ jobs:
       - name: Check shell scripts
         run: bash -n scripts/dev-up.sh scripts/dev-down.sh
 
+  snapshot-benchmark:
+    name: Tenant snapshot before/after benchmark
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: agent-bus/go.mod
+          cache: true
+          cache-dependency-path: agent-bus/go.sum
+      - name: Benchmark base and PR code on the same runner
+        env:
+          BASE_SHA: 9988d00b8dba44575f6e86a11212128042855f4d
+        run: |
+          set -euo pipefail
+          git worktree add --detach /tmp/bee-work-base "$BASE_SHA"
+          cp agent-bus/snapshot_performance_test.go /tmp/bee-work-base/agent-bus/
+          (cd /tmp/bee-work-base/agent-bus && go test -run '^$' -bench '^BenchmarkSnapshotForIdentity$' -benchmem -benchtime=3x -count=5) | tee /tmp/base-bench.txt
+          (cd agent-bus && go test -run '^$' -bench '^BenchmarkSnapshotForIdentity$' -benchmem -benchtime=3x -count=5) | tee /tmp/head-bench.txt
+          base_ns="$(grep '^BenchmarkSnapshotForIdentity-' /tmp/base-bench.txt | awk '{print $3}' | sort -n | sed -n '3p')"
+          head_ns="$(grep '^BenchmarkSnapshotForIdentity-' /tmp/head-bench.txt | awk '{print $3}' | sort -n | sed -n '3p')"
+          if [ -z "$base_ns" ] || [ -z "$head_ns" ]; then
+            echo "Could not extract benchmark medians"
+            exit 1
+          fi
+          awk -v base="$base_ns" -v head="$head_ns" 'BEGIN { printf "Median snapshot speedup: %.2fx (base %.0f ns/op; PR %.0f ns/op)", base/head, base, head; print "" }'
+
   dev-smoke:
     name: Local stack end-to-end smoke test
     runs-on: ubuntu-latest
