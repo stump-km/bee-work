@@ -4,6 +4,10 @@
 **Scope:** bee-work runtime architecture and the first implementation contract  
 **Primary user experience:** one ChatGPT conversation window for the owner; many independent participants behind it.
 
+## Implementation status
+
+The repository implementation is staged against this specification. P3 M0/M1 adds the durable parent/delivery model and recipient-aware claim path in `agent-bus`: `team_requests`, `team_deliveries`, and task routing fields `routing_kind`, `recipient_agent_id`, `parent_request_id`, and `delivery_id`. Existing tasks migrate as `role_queue`; targeted tasks use `participant` routing and require both the registered Agent ID and role snapshot to match. Parent creation and initial fan-out are atomic. This stage intentionally does not expose owner-facing team tools or implement audience discovery, wake tracking, aggregation, coordinator delegation, cancellation, or retries; those belong to M2–M5.
+
 ## 1. Product requirement
 
 The owner must be able to issue a natural-language instruction from one connected ChatGPT MCP endpoint and have bee-work coordinate the whole participant team. The owner must not need to know which connector, role prefix, worker endpoint, or low-level bus tool to call.

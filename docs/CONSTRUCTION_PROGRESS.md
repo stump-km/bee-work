@@ -65,8 +65,20 @@ This file tracks implementation against the bee-work construction handbook. A ph
 
 **P2 acceptance:** complete for the repository and local-stack deployment. Gate-only Bus credentials, HMAC-signed actor context verified by Bus, Worker identity binding, Chat Gateway owner/session isolation, OAuth revocation, structured audit fields, and secret redaction all pass CI and the local end-to-end smoke test. Production service-unit verification remains a deployment-time checklist item; the Bus token must remain Gate-only.
 
-## P3–P6 — Team Orchestrator and operations
+## P3 — Team Orchestrator M0/M1: data model and recipient-aware routing
+
+**Status: M0/M1 implemented; acceptance is covered by PR #36 and its CI run.**
+
+- Added schema version 4 with durable `team_requests` and `team_deliveries` tables, owner/session binding, dispatch mode, immutable audience snapshot, coordinator reference, response-policy JSON, lifecycle status, and per-recipient result reference.
+- Added task routing metadata: `routing_kind`, `recipient_agent_id`, `parent_request_id`, and `delivery_id`. Existing and migrated tasks default to `role_queue`.
+- Added an internal transactional fan-out primitive. It creates one parent request, one delivery, one independently claimable child task, and one creation event per recipient in a single SQLite transaction. Empty, duplicate, malformed, or cardinality-invalid audiences are rejected.
+- Extended claim selection so `participant` tasks require both the exact `agent_id` and the role snapshot. The conditional update repeats the same recipient/role predicate to preserve the invariant under concurrent claim attempts.
+- Added tests for three-recipient broadcast, per-agent claim isolation, legacy role-queue compatibility, legacy database migration, invalid audiences, and full rollback after an injected delivery insert failure.
+
+**M0/M1 boundary:** no owner-facing `team_command`, `team_status`, `team_result`, or `team_cancel` tools are exposed yet. Audience resolution, wake tracking, parent-state aggregation, coordinator synthesis, retries, and UI remain out of scope for this stage.
+
+## P4–P6 — Team M2/M3, Team M4/M5, and operations
 
 **Status: not started.**
 
-No Team Request, per-participant Delivery, targeted task routing, owner-facing team tools, wakeup orchestration, coordinator aggregation, cancellation/retry policy, or final operations dashboard is claimed as implemented. These phases remain blocked until P1 and P2 acceptance criteria are met.
+P4 begins only after M0/M1 acceptance. It covers owner-facing team tools, registry-backed audience resolution, wake delivery tracking, and result collection. P5 covers bounded coordinator delegation, synthesis, cancellation, retries, and audit views. P6 covers Worker/Chat recovery, observability, backup/restore, token rotation, and operational runbooks.
