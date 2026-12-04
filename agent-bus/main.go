@@ -165,17 +165,31 @@ func formatUTC(t time.Time) string {
 
 func (s *BusStore) reclaimExpiredLeasesLocked(ctx context.Context, now time.Time) error {
 	nowStr := formatUTC(now)
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE tasks
-		SET status = 'pending',
-		    claimed_by = '',
-		    lease_expires = '',
-		    updated_at = ?
-		WHERE status = 'in_progress'
-		  AND lease_expires != ''
-		  AND lease_expires < ?
-	`, nowStr, nowStr)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil { return err }
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `SELECT id, claim_generation, claimed_by FROM tasks WHERE status = 'in_progress' AND lease_expires != '' AND lease_expires < ? ORDER BY seq ASC`, nowStr)
+	if err != nil { return err }
+	type expiredTask struct { id string; generation int64; owner string }
+	var expired []expiredTask
+	for rows.Next() {
+		var item expiredTask
+		if err := rows.Scan(&item.id, &item.generation, &item.owner); err != nil { _ = rows.Close(); return err }
+		expired = append(expired, item)
+	}
+	if err := rows.Err(); err != nil { _ = rows.Close(); return err }
+	_ = rows.Close()
+	for _, item := range expired {
+		res, err := tx.ExecContext(ctx, `UPDATE tasks SET status='pending', claimed_by='', lease_expires='', claim_generation=claim_generation+1, last_error='lease_expired', updated_at=? WHERE id=? AND status='in_progress' AND claim_generation=? AND lease_expires < ?`, nowStr, item.id, item.generation, nowStr)
+		if err != nil { return err }
+		n, err := res.RowsAffected()
+		if err != nil { return err }
+		if n == 1 {
+			_, err = tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,claim_generation,occurred_at,details) VALUES(?,?,?,?,?,?)`, item.id, "lease_expired", item.owner, item.generation+1, nowStr, "expired lease reclaimed")
+			if err != nil { return err }
+		}
+	}
+	return tx.Commit()
 }
 
 // --- Presence Registry ---
