@@ -38,6 +38,21 @@ if [[ ! -f "$DATA_DIR/local-owner.token" ]]; then
     --registry "$DATA_DIR/clients.json" \
     --token-dir "$DATA_DIR")
 fi
+if [[ ! -f "$DATA_DIR/local-chat-gateway.token" ]]; then
+  (cd "$ROOT/front-door" && go run . gatectl add local-chat-gateway \
+    --role chat-gateway --owner-id local-chat-gateway \
+    --tools post_task,bus_state,get_artifact \
+    --resources bus://state \
+    --registry "$DATA_DIR/clients.json" \
+    --token-dir "$DATA_DIR")
+fi
+if [[ ! -f "$DATA_DIR/local-test-worker.token" ]]; then
+  (cd "$ROOT/front-door" && go run . gatectl add local-test-worker \
+    --role deepseek --agent-id local-test-worker \
+    --tools claim_next_task,heartbeat_task,complete_task,ping_presence \
+    --registry "$DATA_DIR/clients.json" \
+    --token-dir "$DATA_DIR")
+fi
 
 echo "Building local services..."
 (cd "$ROOT/agent-bus" && go build -o "$BIN_DIR/agent-bus" .)
@@ -60,11 +75,13 @@ start_service front-door env BUS_URL="http://127.0.0.1:8484/mcp" \
   BUS_TOKEN="$BUS_TOKEN" REGISTRY_PATH="$DATA_DIR/clients.json" \
   GATE_ADDR="127.0.0.1:8585" AUDIT_LOG_PATH="$DATA_DIR/audit.log" \
   OAUTH_STORE_PATH="$DATA_DIR/oauth.json" "$BIN_DIR/front-door"
-start_service chat-gateway env BUS_URL="http://127.0.0.1:8484/mcp" \
-  BUS_TOKEN="$BUS_TOKEN" WEB_CODE="$WEB_CODE" LISTEN="127.0.0.1:9000" \
+CHAT_GATE_TOKEN="$(tr -d '\r\n' < "$DATA_DIR/local-chat-gateway.token")"
+WORKER_GATE_TOKEN="$(tr -d '\r\n' < "$DATA_DIR/local-test-worker.token")"
+start_service chat-gateway env BUS_URL="http://127.0.0.1:8585/mcp" \
+  BUS_TOKEN="$CHAT_GATE_TOKEN" WEB_CODE="$WEB_CODE" LISTEN="127.0.0.1:9000" \
   COOKIE_SECURE=false "$BIN_DIR/chat-gateway"
-start_service test-worker env BUS_URL="http://127.0.0.1:8484/mcp" \
-  BUS_TOKEN="$BUS_TOKEN" WORKER_ROLE=deepseek WORKER_AGENT_ID=local-test-worker \
+start_service test-worker env BUS_URL="http://127.0.0.1:8585/mcp" \
+  BUS_TOKEN="$WORKER_GATE_TOKEN" WORKER_ROLE=deepseek WORKER_AGENT_ID=local-test-worker \
   python3 "$ROOT/scripts/dev_worker.py"
 
 for attempt in $(seq 1 30); do
