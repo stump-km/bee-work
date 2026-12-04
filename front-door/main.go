@@ -1542,6 +1542,7 @@ func (g *Gate) handleRevoke(w http.ResponseWriter, r *http.Request) {
 func (g *Gate) oauthAudit(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		detail := "metadata"
+		actorClientID := ""
 		switch r.URL.Path {
 		case "/register":
 			if r.Method == http.MethodPost {
@@ -1555,39 +1556,38 @@ func (g *Gate) oauthAudit(next http.HandlerFunc) http.HandlerFunc {
 				if json.Unmarshal(body, &probe) == nil {
 					host := ""
 					if len(probe.RedirectURIs) > 0 {
-						if u, err := url.Parse(probe.RedirectURIs[0]); err == nil {
-							host = u.Host
-						}
+						if u, err := url.Parse(probe.RedirectURIs[0]); err == nil { host = u.Host }
 					}
 					detail = fmt.Sprintf("register auth=%s grants=%s redir_host=%s", probe.TokenEndpointAuthMethod, strings.Join(probe.GrantTypes, ","), host)
 				}
 			}
 		case "/authorize":
 			if r.Method == http.MethodGet {
-				detail = "authorize client=" + r.URL.Query().Get("client_id")
-			} else {
-				detail = "authorize consent"
-			}
-		case "/token":
+				actorClientID = r.URL.Query().Get("client_id")
+				detail = "authorize client=" + actorClientID
+			} else { detail = "authorize consent" }
+		case "/token", "/revoke":
 			if r.Method == http.MethodPost {
 				body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
 				r.Body = io.NopCloser(bytes.NewReader(body))
 				if vals, err := url.ParseQuery(string(body)); err == nil {
-					detail = "token grant=" + vals.Get("grant_type")
+					actorClientID = vals.Get("client_id")
+					if r.URL.Path == "/token" { detail = "token grant=" + vals.Get("grant_type") }
+					if r.URL.Path == "/revoke" { detail = "revoke token_type_hint=" + vals.Get("token_type_hint") }
 				}
-			}
-		case "/revoke":
-			if r.Method == http.MethodPost {
-				body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
-				r.Body = io.NopCloser(bytes.NewReader(body))
-				if vals, err := url.ParseQuery(string(body)); err == nil {
-					detail = "revoke token_type_hint=" + vals.Get("token_type_hint")
-				}
+				if user, _, ok := r.BasicAuth(); ok && actorClientID == "" { actorClientID = user }
 			}
 		}
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		next(sw, r)
-		g.audit.Log("-", "oauth", detail, r.URL.Path, sw.status)
+		decision, reason := "allow", ""
+		if sw.status >= 400 { decision, reason = "deny", "OAUTH_REQUEST_REJECTED" }
+		g.audit.Record(AuditEvent{
+			EventType:"oauth_request",OccurredAt:time.Now().UTC().Format(time.RFC3339Nano),
+			ActorClientID:safeAuditField(actorClientID),Decision:decision,ReasonCode:reason,
+			RequestID:auditRequestID(r),Method:"oauth",Tool:safeAuditField(detail),
+			Path:safeAuditField(r.URL.Path),Status:sw.status,
+		})
 	}
 }
 
