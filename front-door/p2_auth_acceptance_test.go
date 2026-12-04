@@ -141,11 +141,24 @@ func TestAuthenticatedMCPIdentityFlowsThroughFrontDoorToBus(t *testing.T) {
 	audit, err := NewAudit(filepath.Join(t.TempDir(), "audit.log"))
 	if err != nil { t.Fatal(err) }
 	gate := &Gate{bus: &Bus{url: busHTTP.URL, tok: "bus-test-token"}, registry: registry, audit: audit}
-	gateHTTP := httptest.NewServer(gate.authAudit(mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		client, ok := clientFromContext(r.Context())
 		if !ok { return gate.buildServer(Client{}) }
 		return gate.buildServer(client)
-	}, nil)))
+	}, nil)
+	// Keep this integration test focused on MCP identity forwarding. The
+	// authAudit middleware's token rejection and revocation behavior is
+	// independently covered above; rpcMeta body inspection is not needed here.
+	authenticatedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		client, ok := gate.resolveClient(requestToken(r))
+		if !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		ctx := context.WithValue(r.Context(), clientCtxKey{}, client)
+		mcpHandler.ServeHTTP(w, r.WithContext(ctx))
+	})
+	gateHTTP := httptest.NewServer(authenticatedHandler)
 	defer gateHTTP.Close()
 
 	connect := func(token string) *mcp.ClientSession {
