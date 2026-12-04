@@ -645,44 +645,37 @@ func NewOAuthStore(path string) (*OAuthStore, error) {
 }
 
 func (s *OAuthStore) saveLocked() error {
+	// Prune a copy and publish it in memory only after the durable rename
+	// succeeds. A failed write must not silently consume codes or tokens.
+	cleaned := cloneOAuthData(s.data)
 	now := time.Now()
-	reqs := s.data.Requests[:0]
-	for _, r := range s.data.Requests {
-		if !r.Used && now.Before(r.ExpiresAt) {
-			reqs = append(reqs, r)
-		}
+	reqs := cleaned.Requests[:0]
+	for _, r := range cleaned.Requests {
+		if !r.Used && now.Before(r.ExpiresAt) { reqs = append(reqs, r) }
 	}
-	s.data.Requests = reqs
-	codes := s.data.Codes[:0]
-	for _, c := range s.data.Codes {
-		if !c.Used && now.Before(c.ExpiresAt) {
-			codes = append(codes, c)
-		}
+	cleaned.Requests = reqs
+	codes := cleaned.Codes[:0]
+	for _, c := range cleaned.Codes {
+		if !c.Used && now.Before(c.ExpiresAt) { codes = append(codes, c) }
 	}
-	s.data.Codes = codes
-	toks := s.data.Tokens[:0]
-	for _, t := range s.data.Tokens {
-		if now.Before(t.RefreshExpiresAt) {
-			toks = append(toks, t)
-		}
+	cleaned.Codes = codes
+	toks := cleaned.Tokens[:0]
+	for _, t := range cleaned.Tokens {
+		if now.Before(t.RefreshExpiresAt) { toks = append(toks, t) }
 	}
-	s.data.Tokens = toks
+	cleaned.Tokens = toks
 
-	raw, err := json.MarshalIndent(s.data, "", "  ")
-	if err != nil {
-		return err
-	}
+	raw, err := json.MarshalIndent(cleaned, "", "  ")
+	if err != nil { return err }
 	raw = append(raw, '\n')
 	if dir := filepath.Dir(s.path); dir != "" {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return err
-		}
+		if err := os.MkdirAll(dir, 0o700); err != nil { return err }
 	}
 	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.path)
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil { return err }
+	if err := os.Rename(tmp, s.path); err != nil { return err }
+	s.data = cleaned
+	return nil
 }
 
 func (s *OAuthStore) findClientLocked(id string) *OAuthClient {
