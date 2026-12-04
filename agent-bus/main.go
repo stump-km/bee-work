@@ -940,7 +940,7 @@ func buildServer(store *BusStore) *mcp.Server {
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in BusStateInput) (*mcp.CallToolResult, BusStateSnapshot, error) {
 		store.mu.Lock()
 		defer store.mu.Unlock()
-		snap, err := store.snapshotLocked(ctx)
+		snap, err := store.snapshotForIdentityLocked(ctx, in.OwnerID, in.ClientID)
 		if err != nil {
 			return nil, BusStateSnapshot{}, err
 		}
