@@ -168,8 +168,11 @@ type Task struct {
 	Status       string `json:"status"`
 	Summary      string `json:"summary,omitempty"`
 	ArtifactKey  string `json:"artifact_key,omitempty"`
-	LeaseExpires string `json:"lease_expires,omitempty"`
-	UpdatedAt    string `json:"updated_at"`
+	LeaseExpires    string `json:"lease_expires,omitempty"`
+	ClaimGeneration int64  `json:"claim_generation"`
+	AttemptCount    int64  `json:"attempt_count"`
+	LastError       string `json:"last_error,omitempty"`
+	UpdatedAt       string `json:"updated_at"`
 }
 
 type PostTaskInput struct {
@@ -199,8 +202,9 @@ type ClaimTaskOutput struct {
 }
 
 type HeartbeatTaskInput struct {
-	TaskID  string `json:"task_id" jsonschema:"正在执行的任务 ID"`
-	AgentID string `json:"agent_id" jsonschema:"当前认领该任务的 Agent ID"`
+	TaskID          string `json:"task_id" jsonschema:"正在执行的任务 ID"`
+	AgentID         string `json:"agent_id" jsonschema:"当前认领该任务的 Agent ID"`
+	ClaimGeneration int64  `json:"claim_generation" jsonschema:"本次认领返回的代次令牌"`
 }
 
 type HeartbeatTaskOutput struct {
@@ -209,8 +213,9 @@ type HeartbeatTaskOutput struct {
 }
 
 type CompleteTaskInput struct {
-	TaskID      string `json:"task_id" jsonschema:"要更新的任务 ID"`
-	AgentID     string `json:"agent_id" jsonschema:"执行该任务的 Agent ID"`
+	TaskID          string `json:"task_id" jsonschema:"要更新的任务 ID"`
+	AgentID         string `json:"agent_id" jsonschema:"执行该任务的 Agent ID"`
+	ClaimGeneration int64  `json:"claim_generation" jsonschema:"本次认领返回的代次令牌"`
 	Summary     string `json:"summary" jsonschema:"简短执行摘要（建议控制在几百字内，避免撑爆下游上下文）"`
 	FullContent string `json:"full_content,omitempty" jsonschema:"可选：完整输出/报告/代码正文，存入共享产物供按需读取"`
 	ArtifactKey string `json:"artifact_key,omitempty" jsonschema:"可选：存入共享产物的键名（若未填则沿用任务预设键名）"`
