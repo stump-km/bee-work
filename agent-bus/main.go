@@ -340,7 +340,7 @@ type ClaimTaskOutput struct {
 type HeartbeatTaskInput struct {
 	TaskID          string `json:"task_id" jsonschema:"正在执行的任务 ID"`
 	AgentID         string `json:"agent_id" jsonschema:"当前认领该任务的 Agent ID"`
-	ClaimGeneration int64  `json:"claim_generation" jsonschema:"本次认领返回的代次令牌"`
+	ClaimGeneration int64  `json:"claim_generation,omitempty" jsonschema:"可选：本次认领返回的代次令牌；旧 Worker 仅在首次认领时可省略"`
 }
 
 type HeartbeatTaskOutput struct {
@@ -664,8 +664,13 @@ func buildServer(store *BusStore) *mcp.Server {
 		store.mu.Lock()
 		defer store.mu.Unlock()
 
-		if in.ClaimGeneration <= 0 {
-			return nil, HeartbeatTaskOutput{}, errors.New("claim_generation is required")
+		generation := in.ClaimGeneration
+		if generation <= 0 {
+			var attempts int64
+			err := store.db.QueryRowContext(ctx, `SELECT claim_generation, attempt_count FROM tasks WHERE id=? AND status='in_progress' AND claimed_by=?`, taskID, agentID).Scan(&generation, &attempts)
+			if err != nil || attempts != 1 {
+				return nil, HeartbeatTaskOutput{}, errors.New("claim_generation is required after the first claim attempt")
+			}
 		}
 		now := time.Now().UTC()
 		leaseExp := formatUTC(now.Add(store.leaseTTL))
@@ -676,7 +681,7 @@ func buildServer(store *BusStore) *mcp.Server {
 			SET lease_expires = ?, updated_at = ?
 			WHERE id = ? AND status = 'in_progress' AND claimed_by = ?
 			  AND claim_generation = ? AND lease_expires > ?
-		`, leaseExp, nowStr, taskID, agentID, in.ClaimGeneration, nowStr)
+		`, leaseExp, nowStr, taskID, agentID, generation, nowStr)
 		if err != nil {
 			return nil, HeartbeatTaskOutput{}, err
 		}
@@ -711,12 +716,17 @@ func buildServer(store *BusStore) *mcp.Server {
 		store.mu.Lock()
 		defer store.mu.Unlock()
 
-		if in.ClaimGeneration <= 0 {
-			return nil, CompleteTaskOutput{}, errors.New("claim_generation is required")
+		generationToken := in.ClaimGeneration
+		if generationToken <= 0 {
+			var attempts int64
+			err := store.db.QueryRowContext(ctx, `SELECT claim_generation, attempt_count FROM tasks WHERE id=? AND status='in_progress' AND claimed_by=?`, taskID, agentID).Scan(&generationToken, &attempts)
+			if err != nil || attempts != 1 {
+				return nil, CompleteTaskOutput{}, errors.New("claim_generation is required after the first claim attempt")
+			}
 		}
 		now := time.Now().UTC()
 		nowStr := formatUTC(now)
-		idempotencyKey := fmt.Sprintf("%s:%d:complete", taskID, in.ClaimGeneration)
+		idempotencyKey := fmt.Sprintf("%s:%d:complete", taskID, generationToken)
 		var receiptActor, receiptStatus, receiptArtifact string
 		receiptErr := store.db.QueryRowContext(ctx, `SELECT actor_id, status, artifact_key FROM completion_receipts WHERE idempotency_key = ?`, idempotencyKey).Scan(&receiptActor, &receiptStatus, &receiptArtifact)
 		if receiptErr == nil {
@@ -729,7 +739,7 @@ func buildServer(store *BusStore) *mcp.Server {
 		err := store.db.QueryRowContext(ctx, `SELECT artifact_key, status, claimed_by, claim_generation, lease_expires FROM tasks WHERE id = ?`, taskID).Scan(&existingArtifactKey, &statusNow, &claimedNow, &generation, &leaseExpires)
 		if errors.Is(err, sql.ErrNoRows) { return nil, CompleteTaskOutput{}, fmt.Errorf("task %q not found", taskID) }
 		if err != nil { return nil, CompleteTaskOutput{}, err }
-		if statusNow != "in_progress" || claimedNow != agentID || generation != in.ClaimGeneration {
+		if statusNow != "in_progress" || claimedNow != agentID || generation != generationToken {
 			return nil, CompleteTaskOutput{}, fmt.Errorf("stale claim rejected for task %q (owner=%q generation=%d)", taskID, claimedNow, generation)
 		}
 		if leaseExpires == "" || leaseExpires <= nowStr {
@@ -771,8 +781,8 @@ func buildServer(store *BusStore) *mcp.Server {
 			_, err = tx.ExecContext(ctx, `INSERT INTO artifacts (artifact_key, content, updated_at) VALUES (?, ?, ?) ON CONFLICT(artifact_key) DO UPDATE SET content=excluded.content,updated_at=excluded.updated_at`, artKey, in.FullContent, nowStr)
 			if err != nil { return nil, CompleteTaskOutput{}, err }
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,claim_generation,occurred_at,details) VALUES(?,?,?,?,?,?)`, taskID, status, agentID, in.ClaimGeneration, nowStr, "task terminal transition"); err != nil { return nil, CompleteTaskOutput{}, err }
-		if _, err := tx.ExecContext(ctx, `INSERT INTO completion_receipts(idempotency_key,task_id,claim_generation,actor_id,status,artifact_key,created_at) VALUES(?,?,?,?,?,?,?)`, idempotencyKey, taskID, in.ClaimGeneration, agentID, status, artKey, nowStr); err != nil { return nil, CompleteTaskOutput{}, err }
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(task_id,event_type,actor_id,claim_generation,occurred_at,details) VALUES(?,?,?,?,?,?)`, taskID, status, agentID, generationToken, nowStr, "task terminal transition"); err != nil { return nil, CompleteTaskOutput{}, err }
+		if _, err := tx.ExecContext(ctx, `INSERT INTO completion_receipts(idempotency_key,task_id,claim_generation,actor_id,status,artifact_key,created_at) VALUES(?,?,?,?,?,?,?)`, idempotencyKey, taskID, generationToken, agentID, status, artKey, nowStr); err != nil { return nil, CompleteTaskOutput{}, err }
 		if err := tx.Commit(); err != nil { return nil, CompleteTaskOutput{}, err }
 		// Completing a task is also proof of life.
 		_ = store.touchPresenceLocked(ctx, agentID, "", "", time.Now().UTC())
