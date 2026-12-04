@@ -202,15 +202,15 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 	artifactColumns := map[string]bool{}
 	arows, err := db.Query(`PRAGMA table_info(artifacts)`)
 	if err != nil { _ = db.Close(); return nil, err }
-	for rows.Next() {
+	for arows.Next() {
 		var cid, notnull, pk int
 		var name, ctype string
 		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil { _ = rows.Close(); _ = db.Close(); return nil, err }
+		if err := arows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil { _ = arows.Close(); _ = db.Close(); return nil, err }
 		artifactColumns[name] = true
 	}
-	if err := rows.Err(); err != nil { _ = rows.Close(); _ = db.Close(); return nil, err }
-	_ = rows.Close()
+	if err := arows.Err(); err != nil { _ = arows.Close(); _ = db.Close(); return nil, err }
+	_ = arows.Close()
 	for name, ddl := range map[string]string{
 		"task_id": `ALTER TABLE artifacts ADD COLUMN task_id TEXT NOT NULL DEFAULT ''`,
 		"owner_id": `ALTER TABLE artifacts ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''`,
