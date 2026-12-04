@@ -12,7 +12,11 @@ func TestBusConnectHonorsCallerContext(t *testing.T) {
 	requestStarted := make(chan struct{}, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select { case requestStarted <- struct{}{}: default: }
-		<-r.Context().Done()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+			w.WriteHeader(http.StatusOK)
+		}
 	}))
 	t.Cleanup(server.Close)
 
