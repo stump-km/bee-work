@@ -60,6 +60,15 @@ func TestAuthenticatedFrontDoorRequestReachesBusWithRegistryIdentity(t *testing.
 	audit, err := NewAudit(filepath.Join(t.TempDir(), "audit.log"))
 	if err != nil { t.Fatal(err) }
 	gate := &Gate{bus: &Bus{url: busHTTP.URL, tok: "bus-secret"}, registry: registry, audit: audit, oauth: oauthStore}
+	if bound, ok := oauthStore.ResolveAccess(oauthAccess); !ok || bound != "registry-owner" {
+		t.Fatalf("OAuth test fixture access token did not resolve: bound=%q ok=%v", bound, ok)
+	}
+	if _, ok := registry.Get("registry-owner"); !ok {
+		t.Fatal("OAuth-bound registry identity was not persisted")
+	}
+	if _, ok := gate.resolveClient(oauthAccess); !ok {
+		t.Fatal("Gate could not resolve the OAuth access token to its registry identity")
+	}
 	gateHandler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		client, ok := clientFromContext(r.Context())
 		if !ok { return gate.buildServer(Client{}) }
