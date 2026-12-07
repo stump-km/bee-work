@@ -1,0 +1,138 @@
+# Gemini Worker VPS deployment
+
+## Topology
+
+```text
+Owner MCP client
+  -> Front Door (Owner identity)
+  -> Bus / SQLite
+       | atomic team delivery + wake_outbox
+       v
+  Bus wake dispatcher (--wake-dispatch)
+       | signed HTTPS envelope (IDs only)
+       v
+  TLS reverse proxy
+       -> Rust Gemini Worker (/wake)
+            | exact task claim / heartbeat / complete
+            v
+          Front Door (Gemini Worker identity)
+            -> Bus
+```
+
+The dispatcher runs alongside the Bus process on the same VPS and uses the Bus database locally. It does not expose an additional public API. Only Front Door is exposed for MCP traffic. The Worker is exposed only through a public HTTPS reverse proxy on its dedicated wake path.
+
+## 1. Build the Worker
+
+Install Rust stable and build:
+
+```sh
+cd gemini-worker
+cargo test
+cargo build --release
+sudo install -m 0755 target/release/bee-gemini-worker /opt/bee-work/bin/bee-gemini-worker
+```
+
+Create a dedicated service account and state directory:
+
+```sh
+sudo useradd --system --home /nonexistent --shell /usr/sbin/nologin bee-worker
+sudo install -d -o bee-worker -g bee-worker -m 0750 /var/lib/bee-work/gemini-worker
+sudo install -d -o root -g root -m 0755 /etc/bee-work
+```
+
+## 2. Provision the Front Door Agent identity
+
+Create a Worker client in the private Front Door registry with a stable Agent ID, role `gemini`, the intended Owner ID, and only these tools: `claim_next_task`, `heartbeat_task`, and `complete_task`. The Worker token must be a dedicated Front Door credential; never give it `MCP_BUS_TOKEN`.
+
+The Bus claim input now accepts an optional `task_id`. The Front Door wrapper injects the registered role and Agent ID and forwards that exact task ID. This prevents a wake for one delivery from accidentally claiming an older role-queue task.
+
+## 3. Configure the endpoint and signing key
+
+Choose a unique key ID, for example `gemini-vps-2026-01`. Generate at least 32 random bytes and store the same secret in two private places: the Bus service environment as a JSON map under `BEE_WAKE_SIGNING_KEYS`, and the Worker environment as `WAKE_SHARED_SECRET`. The raw secret must never be committed or stored in the Bus database.
+
+Example Bus environment value (replace the placeholder locally; do not paste a real secret into Git):
+
+```sh
+BEE_WAKE_SIGNING_KEYS='{"gemini-vps-2026-01":"REPLACE_WITH_32_BYTE_OR_LONGER_RANDOM_SECRET"}'
+```
+
+Register the HTTPS endpoint in the Bus database using an administrator shell on the VPS. This is trusted deployment configuration, not a task or Owner command:
+
+```sql
+INSERT INTO agent_wake_configs
+  (agent_id, endpoint_url, key_id, enabled, created_at, updated_at)
+VALUES
+  ('gemini-agent-1', 'https://gemini-worker.example.com/wake',
+   'gemini-vps-2026-01', 1,
+   strftime('%Y-%m-%dT%H:%M:%f000000Z','now'),
+   strftime('%Y-%m-%dT%H:%M:%f000000Z','now'))
+ON CONFLICT(agent_id) DO UPDATE SET
+  endpoint_url=excluded.endpoint_url,
+  key_id=excluded.key_id,
+  enabled=excluded.enabled,
+  updated_at=excluded.updated_at;
+```
+
+Only use a public HTTPS hostname. The dispatcher rejects loopback, private, link-local, multicast, and unspecified DNS answers; it pins the resolved public IP for the connection and does not follow redirects. Endpoint changes require trusted host administration and should be audited operationally.
+
+## 4. Configure TLS reverse proxy
+
+Bind the Worker to loopback where possible:
+
+```
+LISTEN_ADDR=127.0.0.1:8787
+```
+
+Example Caddy site:
+
+```
+gemini-worker.example.com {
+    reverse_proxy 127.0.0.1:8787
+}
+```
+
+Restrict the public firewall to HTTPS. Do not expose port 8787 directly. The reverse proxy must preserve the request body and the `X-Bee-Wake-Key-ID`, `X-Bee-Wake-Timestamp`, and `X-Bee-Wake-Signature` headers.
+
+## 5. Worker environment and systemd
+
+Create `/etc/bee-work/gemini-worker.env` with root-only permissions:
+
+```sh
+LISTEN_ADDR=127.0.0.1:8787
+AGENT_ID=gemini-agent-1
+AGENT_ROLE=gemini
+WAKE_KEY_ID=gemini-vps-2026-01
+WAKE_SHARED_SECRET=REPLACE_WITH_THE_SAME_RANDOM_SECRET
+FRONT_DOOR_MCP_URL=https://gate.example.com/mcp
+FRONT_DOOR_TOKEN=REPLACE_WITH_DEDICATED_WORKER_TOKEN
+GEMINI_API_KEY=REPLACE_WITH_GEMINI_API_KEY
+GEMINI_MODEL=gemini-2.5-flash
+HEARTBEAT_INTERVAL_SECS=300
+WAKE_DB_PATH=/var/lib/bee-work/gemini-worker/wake-receipts.sqlite
+```
+
+```sh
+sudo chmod 0600 /etc/bee-work/gemini-worker.env
+sudo chown root:root /etc/bee-work/gemini-worker.env
+sudo cp deploy/systemd/bee-gemini-worker.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now bee-gemini-worker
+```
+
+Install the Bus with `--wake-dispatch` and set `BEE_WAKE_SIGNING_KEYS` in its private environment file. Restart the Bus after changing dispatcher environment values. The dispatcher is opt-in; without the flag or signing-key map it does not deliver wake requests.
+
+## 6. Acceptance matrix
+
+Before enabling a production Agent, test:
+
+1. A direct Owner team command creates exactly one delivery, one child task, and one outbox row in a single transaction.
+2. A role/broadcast command creates one independent child task and outbox row per configured event-wake participant; non-event Agents do not receive outbox rows.
+3. A valid wake reaches the Worker and returns HTTP 202; the Worker claims only the named task and verifies Agent and delivery IDs.
+4. The Worker heartbeats during a long model call and completes with the exact claim generation.
+5. Duplicate, malformed, expired, wrong-key, wrong-Agent, and tampered-body wake requests are rejected or idempotently acknowledged as appropriate.
+6. Dispatcher timeout, non-2xx response, process restart, expired dispatcher lease, and dead-letter budget behave as specified.
+7. Kill the Worker during model execution; after the Bus lease expires, dispatcher reconciliation reissues a wake and the next claim generation fences the old attempt.
+8. A stale completion from the previous generation is rejected; a different Owner/Client cannot read the task or artifact.
+9. Verify no prompt, artifact body, Front Door token, Gemini key, or wake secret appears in wake envelopes or logs.
+
+M3.4 is accepted only after this matrix passes on the actual VPS with the real Front Door registry and an Owner MCP session. A local unit test or a successful build is not a substitute.
