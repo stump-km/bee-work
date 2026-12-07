@@ -47,7 +47,7 @@ claimed, heartbeated and reviewed.
 
 ## Developer quick start (P0)
 
-Requirements: install the Go toolchains specified by the three module `go.mod` files, Python 3.12+, and Make.
+Requirements: install the Go toolchains specified by the three module `go.mod` files, Python 3.12+, Rust stable (Cargo), and Make.
 
 ```sh
 git clone https://github.com/stump-km/bee-work.git
