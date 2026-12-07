@@ -214,7 +214,11 @@ async fn mcp_tool(state: &AppState, name: &str, args: Value) -> Result<Value> {
         "protocolVersion":MCP_PROTOCOL_VERSION,"capabilities":{},"clientInfo":{"name":"bee-gemini-worker","version":"0.1.0"}
     }),None).await?;
     let session=sid.ok_or_else(||anyhow!("Front Door did not return an MCP session ID"))?;
-    let _=init;
+    let negotiated = init["result"]["protocolVersion"].as_str().unwrap_or("");
+    if negotiated != MCP_PROTOCOL_VERSION {
+        close_mcp_session(state,&session).await;
+        return Err(anyhow!("Front Door negotiated unsupported MCP protocol version {negotiated:?}"));
+    }
     if let Err(err)=mcp_notify(state,"notifications/initialized",&session).await {
         close_mcp_session(state,&session).await;
         return Err(err);
