@@ -198,7 +198,7 @@ async fn claim_task(state: &AppState, task_id: &str) -> Result<Option<Task>> {
     let claim:ClaimOutput=serde_json::from_value(result)?;
     if !claim.found {info!(task=%task_id,message=?claim.message,"wake had no claimable task");return Ok(None);}
     let task=claim.task.ok_or_else(||anyhow!("Bus reported found=true without task"))?;
-    if task.id!=task_id || task.routing_kind!="participant" || task.recipient_agent_id.as_deref()!=Some(&state.cfg.agent_id) {
+    if task.id!=task_id || task.routing_kind!="participant" || task.recipient_agent_id.as_deref()!=Some(state.cfg.agent_id.as_str()) {
         return Err(anyhow!("Bus returned a task that does not match the wake recipient"));
     }
     Ok(Some(task))
