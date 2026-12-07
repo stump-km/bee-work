@@ -151,3 +151,36 @@ Before enabling a production Agent, test:
 10. Verify no prompt, artifact body, Front Door token, Gemini key, or wake secret appears in wake envelopes or logs.
 
 M3.4 is accepted only after this matrix passes on the actual VPS with the real Front Door registry and an Owner MCP session. A local unit test or a successful build is not a substitute.
+
+## 7. Operations and dead-letter recovery
+
+Check the Worker service and public health endpoint:
+
+```sh
+sudo systemctl status bee-gemini-worker
+sudo journalctl -u bee-gemini-worker -n 100 --no-pager
+curl -fsS https://gemini-worker.example.com/healthz
+```
+
+Inspect outbox state using the Bus SQLite database on the Bus host:
+
+```sql
+SELECT state, COUNT(*) FROM wake_outbox GROUP BY state;
+SELECT event_id, agent_id, task_id, state, attempts, next_attempt_at, last_error
+FROM wake_outbox
+WHERE state IN ('pending', 'leased', 'dead_letter')
+ORDER BY updated_at DESC
+LIMIT 100;
+```
+
+A dead-letter row is not proof that the task failed; it means wake delivery exhausted its retry budget. First correct the endpoint, DNS/TLS, signing key, or Worker availability. Then verify that the Bus task is still pending or has an expired lease before requeueing that specific event. Example, after replacing the event ID with the inspected value:
+
+```sql
+UPDATE wake_outbox
+SET state='pending', attempts=0, next_attempt_at=strftime('%Y-%m-%dT%H:%M:%f000000Z','now'),
+    lease_owner='', lease_expires='', last_error='', updated_at=strftime('%Y-%m-%dT%H:%M:%f000000Z','now')
+WHERE event_id='wake-REPLACE_WITH_TASK_ID' AND state='dead_letter';
+```
+
+Do not requeue every dead-letter row indiscriminately. Never place prompt text or credentials in the outbox.
+
