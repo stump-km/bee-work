@@ -122,6 +122,7 @@ func TestWakeEndpointAddressValidationRejectsSpecialUseRanges(t *testing.T) {
   want bool
  }{
   {"8.8.8.8", true},
+  {"0.1.2.3", false},
   {"1.1.1.1", true},
   {"10.0.0.1", false},
   {"100.64.0.1", false},
