@@ -72,13 +72,14 @@ Receipt persistence is idempotent by event_id, but the receipt does not permanen
 1. Receive and authenticate the wake envelope.
 2. Persist the event receipt for a short observability window and coalesce duplicates while the same task is active in this process. A replay after restart must be allowed to retry the Bus claim; the Bus, not a local receipt table, prevents duplicate effective claims.
 3. Authenticate to Front Door using the Gemini Agent's own least-privilege credential.
-4. Call claim_next_task with its registered Agent ID and role. It must only execute a task actually returned by the Bus.
-5. Verify task ID, recipient Agent ID, delivery ID, and current claim generation.
-6. Retrieve only the context/artifacts explicitly authorized for this task.
-7. Start a heartbeat loop while Gemini is executing. Stop execution if heartbeat reports lease expiry, generation mismatch, cancellation, or loss of ownership.
-8. Invoke the configured Gemini API (Gemini Developer API or Vertex AI, selected by deployment configuration).
-9. Commit the result through complete_task using the exact claim generation. Completion remains the only authoritative success signal.
-10. Release runtime resources and report telemetry without exposing prompt content or credentials.
+4. Register and refresh Owner-scoped presence through `ping_presence`, including while idle. This is a presence heartbeat, not task polling, and keeps the event-wake Agent selectable in the Owner roster.
+5. Call claim_next_task with its registered Agent ID and role. It must only execute a task actually returned by the Bus.
+6. Verify task ID, recipient Agent ID, delivery ID, and current claim generation.
+7. Retrieve only the context/artifacts explicitly authorized for this task.
+8. Start a heartbeat loop while Gemini is executing. Stop execution if heartbeat reports lease expiry, generation mismatch, cancellation, or loss of ownership.
+9. Invoke the configured Gemini API (Gemini Developer API or Vertex AI, selected by deployment configuration).
+10. Commit the result through complete_task using the exact claim generation. Completion remains the only authoritative success signal.
+11. Release runtime resources and report telemetry without exposing prompt content or credentials.
 
 The adapter is an Agent runtime, not a proxy that lets ChatGPT call Gemini directly. It has its own identity, credential, role/skills declaration, and private runtime configuration.
 
