@@ -28,6 +28,7 @@ struct Config {
     gemini_model: String,
     heartbeat_secs: u64,
     presence_secs: u64,
+    max_concurrent_tasks: usize,
     gemini_timeout_secs: u64,
     wake_db: String,
 }
@@ -107,6 +108,7 @@ fn load_config() -> Result<Config> {
         gemini_model: env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".into()),
         heartbeat_secs: env::var("HEARTBEAT_INTERVAL_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(300),
         presence_secs: env::var("PRESENCE_INTERVAL_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60).clamp(30, 90),
+        max_concurrent_tasks: env::var("MAX_CONCURRENT_TASKS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).clamp(1, 8),
         gemini_timeout_secs: env::var("GEMINI_REQUEST_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(1800).max(60),
         wake_db: env::var("WAKE_DB_PATH").unwrap_or_else(|_| "./wake-receipts.sqlite".into()),
     })
@@ -138,9 +140,14 @@ fn record_receipt(db: &Arc<Mutex<Connection>>, event_id: &str) -> Result<()> {
     )?;
     Ok(())
 }
-fn activate_task(active: &Arc<Mutex<HashSet<String>>>, task_id: &str) -> Result<bool> {
+#[derive(Debug, PartialEq, Eq)]
+enum TaskActivation { Activated, AlreadyActive, AtCapacity }
+fn activate_task(active: &Arc<Mutex<HashSet<String>>>, task_id: &str, limit: usize) -> Result<TaskActivation> {
     let mut guard = active.lock().map_err(|_| anyhow!("active task lock poisoned"))?;
-    Ok(guard.insert(task_id.to_owned()))
+    if guard.contains(task_id) { return Ok(TaskActivation::AlreadyActive); }
+    if guard.len() >= limit { return Ok(TaskActivation::AtCapacity); }
+    guard.insert(task_id.to_owned());
+    Ok(TaskActivation::Activated)
 }
 fn release_task(active: &Arc<Mutex<HashSet<String>>>, task_id: &str) {
     if let Ok(mut guard) = active.lock() { guard.remove(task_id); }
@@ -159,9 +166,15 @@ async fn receive_wake(State(state): State<AppState>, headers: HeaderMap, body: B
         return Err((StatusCode::GONE,"wake envelope expired or has invalid lifetime".into()));
     }
     record_receipt(&state.db,&event.event_id).map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
-    let activated = activate_task(&state.active,&event.task_id)
-        .map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
-    if !activated { return Ok((StatusCode::ACCEPTED,"task already active")); }
+    match activate_task(&state.active,&event.task_id,state.cfg.max_concurrent_tasks)
+        .map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))? {
+        TaskActivation::Activated => {},
+        TaskActivation::AlreadyActive => return Ok((StatusCode::ACCEPTED,"task already active")),
+        // A 202 is safe here: the Bus reconciliation loop will re-wake this
+        // still-pending task after the acknowledgement window without burning
+        // the delivery retry budget.
+        TaskActivation::AtCapacity => return Ok((StatusCode::ACCEPTED,"worker at capacity; task remains pending")),
+    }
     let task_id=event.task_id.clone();
     let cloned=state.clone();
     tokio::spawn(async move {
@@ -350,6 +363,7 @@ mod tests {
             gemini_model: "test-model".into(),
             heartbeat_secs: 10,
             presence_secs: 60,
+            max_concurrent_tasks: 2,
             gemini_timeout_secs: 60,
             wake_db: ":memory:".into(),
         }
@@ -544,9 +558,10 @@ mod tests {
         // a process has restarted (or the prior execution has ended), a replay
         // is allowed to try the authoritative Bus claim again.
         let active = Arc::new(Mutex::new(HashSet::new()));
-        assert!(activate_task(&active,"task-1").unwrap());
-        assert!(!activate_task(&active,"task-1").unwrap());
+        assert_eq!(activate_task(&active,"task-1",1).unwrap(),TaskActivation::Activated);
+        assert_eq!(activate_task(&active,"task-1",1).unwrap(),TaskActivation::AlreadyActive);
+        assert_eq!(activate_task(&active,"task-2",1).unwrap(),TaskActivation::AtCapacity);
         release_task(&active,"task-1");
-        assert!(activate_task(&active,"task-1").unwrap());
+        assert_eq!(activate_task(&active,"task-2",1).unwrap(),TaskActivation::Activated);
     }
 }
