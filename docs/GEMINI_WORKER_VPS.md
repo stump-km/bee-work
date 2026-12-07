@@ -42,7 +42,17 @@ sudo install -d -o root -g root -m 0755 /etc/bee-work
 
 ## 2. Provision the Front Door Agent identity
 
-Create a Worker client in the private Front Door registry with a stable Agent ID, role `gemini`, the intended Owner ID, and only these tools: `claim_next_task`, `heartbeat_task`, and `complete_task`. The Worker token must be a dedicated Front Door credential; never give it `MCP_BUS_TOKEN`.
+Create a Worker client in the private Front Door registry with a stable Agent ID, role `gemini`, the intended Owner ID, and only these tools: `claim_next_task`, `heartbeat_task`, and `complete_task`. For example, run the existing Front Door admin CLI on the host (replace the Owner ID and registry paths with the deployment's actual values):
+
+```sh
+./front-door gatectl add gemini-worker \
+  --role gemini \
+  --agent-id gemini-agent-1 \
+  --owner-id <OWNER_ID> \
+  --tools claim_next_task,heartbeat_task,complete_task
+```
+
+The command writes a one-time token file in the registry directory (or the configured token directory). Copy its contents into the private Worker environment file as `FRONT_DOOR_TOKEN`; do not commit the token file. The Worker token must be a dedicated Front Door credential; never give it `MCP_BUS_TOKEN`.
 
 The Bus claim input now accepts an optional `task_id`. The Front Door wrapper injects the registered role and Agent ID and forwards that exact task ID. This prevents a wake for one delivery from accidentally claiming an older role-queue task.
 
