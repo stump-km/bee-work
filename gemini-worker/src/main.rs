@@ -1,0 +1,268 @@
+use anyhow::{anyhow, Context, Result};
+use axum::{body::Bytes, extract::State, http::{HeaderMap, StatusCode}, routing::{get, post}, Json, Router};
+use chrono::{DateTime, Utc};
+use hmac::{Hmac, Mac};
+use reqwest::{Client, Response};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::Sha256;
+use std::{collections::HashSet, env, net::SocketAddr, sync::{Arc, Mutex}, time::Duration};
+use tokio::{net::TcpListener, time};
+use tracing::{error, info, warn};
+
+type HmacSha256 = Hmac<Sha256>;
+
+#[derive(Clone)]
+struct Config {
+    listen: String,
+    key_id: String,
+    wake_secret: Vec<u8>,
+    agent_id: String,
+    role: String,
+    front_door_url: String,
+    front_door_token: String,
+    gemini_api_key: String,
+    gemini_model: String,
+    heartbeat_secs: u64,
+    wake_db: String,
+}
+#[derive(Clone)]
+struct AppState {
+    cfg: Arc<Config>,
+    http: Client,
+    db: Arc<Mutex<Connection>>,
+    active: Arc<Mutex<HashSet<String>>>,
+}
+#[derive(Debug, Deserialize)]
+struct WakeEnvelope {
+    schema_version: u32,
+    event_id: String,
+    agent_id: String,
+    task_id: String,
+    delivery_id: String,
+    issued_at: String,
+    expires_at: String,
+}
+#[derive(Debug, Deserialize)]
+struct Task {
+    id: String,
+    title: String,
+    target_role: String,
+    payload: String,
+    artifact_key: Option<String>,
+    routing_kind: String,
+    recipient_agent_id: Option<String>,
+    delivery_id: Option<String>,
+    claim_generation: i64,
+}
+#[derive(Debug, Deserialize)]
+struct ClaimOutput {
+    found: bool,
+    task: Option<Task>,
+    message: Option<String>,
+}
+#[derive(Debug, Deserialize)]
+struct GeminiResponse {
+    candidates: Option<Vec<GeminiCandidate>>,
+    error: Option<Value>,
+}
+#[derive(Debug, Deserialize)]
+struct GeminiCandidate {
+    content: Option<GeminiContent>,
+}
+#[derive(Debug, Deserialize)]
+struct GeminiContent {
+    parts: Option<Vec<GeminiPart>>,
+}
+#[derive(Debug, Deserialize)]
+struct GeminiPart {
+    text: Option<String>,
+}
+
+fn required(name: &str) -> Result<String> {
+    env::var(name).with_context(|| format!("required environment variable {name} is missing"))
+}
+fn load_config() -> Result<Config> {
+    let secret = required("WAKE_SHARED_SECRET")?;
+    if secret.as_bytes().len() < 32 { return Err(anyhow!("WAKE_SHARED_SECRET must contain at least 32 bytes")); }
+    Ok(Config {
+        listen: env::var("LISTEN_ADDR").unwrap_or_else(|_| "0.0.0.0:8787".into()),
+        key_id: required("WAKE_KEY_ID")?,
+        wake_secret: secret.into_bytes(),
+        agent_id: required("AGENT_ID")?,
+        role: env::var("AGENT_ROLE").unwrap_or_else(|_| "gemini".into()),
+        front_door_url: required("FRONT_DOOR_MCP_URL")?,
+        front_door_token: required("FRONT_DOOR_TOKEN")?,
+        gemini_api_key: required("GEMINI_API_KEY")?,
+        gemini_model: env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".into()),
+        heartbeat_secs: env::var("HEARTBEAT_INTERVAL_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(300),
+        wake_db: env::var("WAKE_DB_PATH").unwrap_or_else(|_| "./wake-receipts.sqlite".into()),
+    })
+}
+fn verify_signature(cfg: &Config, headers: &HeaderMap, body: &[u8]) -> Result<()> {
+    let key_id = headers.get("x-bee-wake-key-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if key_id != cfg.key_id { return Err(anyhow!("unknown key id")); }
+    let timestamp = headers.get("x-bee-wake-timestamp").and_then(|v| v.to_str().ok()).ok_or_else(||anyhow!("missing timestamp"))?;
+    let unix: i64 = timestamp.parse().context("invalid timestamp")?;
+    if (Utc::now().timestamp() - unix).abs() > 300 { return Err(anyhow!("wake timestamp outside allowed clock skew")); }
+    let signature = headers.get("x-bee-wake-signature").and_then(|v| v.to_str().ok()).ok_or_else(||anyhow!("missing signature"))?;
+    let provided = hex::decode(signature).context("invalid signature encoding")?;
+    let mut mac = HmacSha256::new_from_slice(&cfg.wake_secret)?;
+    mac.update(timestamp.as_bytes());
+    mac.update(b"\n");
+    mac.update(body);
+    mac.verify_slice(&provided).map_err(|_|anyhow!("invalid wake signature"))
+}
+fn receipt_once(db: &Arc<Mutex<Connection>>, event_id: &str) -> Result<bool> {
+    let conn = db.lock().map_err(|_|anyhow!("wake receipt database lock poisoned"))?;
+    let now = Utc::now().timestamp();
+    conn.execute("DELETE FROM wake_receipts WHERE received_at < ?1", params![now - 120])?;
+    let changed = conn.execute("INSERT OR IGNORE INTO wake_receipts(event_id,received_at) VALUES(?1,?2)", params![event_id,now])?;
+    Ok(changed == 1)
+}
+async fn health() -> &'static str { "ok" }
+async fn receive_wake(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Result<(StatusCode, &'static str), (StatusCode, String)> {
+    if body.len() > 64 * 1024 { return Err((StatusCode::PAYLOAD_TOO_LARGE,"wake body too large".into())); }
+    verify_signature(&state.cfg,&headers,&body).map_err(|e|(StatusCode::UNAUTHORIZED,e.to_string()))?;
+    let event: WakeEnvelope = serde_json::from_slice(&body).map_err(|e|(StatusCode::BAD_REQUEST,e.to_string()))?;
+    if event.schema_version != 1 || event.agent_id != state.cfg.agent_id || event.event_id.is_empty() || event.task_id.is_empty() {
+        return Err((StatusCode::BAD_REQUEST,"invalid wake envelope".into()));
+    }
+    let expiry: DateTime<Utc> = DateTime::parse_from_rfc3339(&event.expires_at).map_err(|e|(StatusCode::BAD_REQUEST,e.to_string()))?.with_timezone(&Utc);
+    let issued: DateTime<Utc> = DateTime::parse_from_rfc3339(&event.issued_at).map_err(|e|(StatusCode::BAD_REQUEST,e.to_string()))?.with_timezone(&Utc);
+    if expiry <= Utc::now() || issued > Utc::now() + chrono::Duration::minutes(5) || expiry - issued > chrono::Duration::minutes(5) {
+        return Err((StatusCode::GONE,"wake envelope expired or has invalid lifetime".into()));
+    }
+    let fresh = receipt_once(&state.db,&event.event_id).map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
+    if !fresh { return Ok((StatusCode::ACCEPTED,"duplicate wake acknowledged")); }
+    {
+        let mut active=state.active.lock().map_err(|_|(StatusCode::INTERNAL_SERVER_ERROR,"active task lock poisoned".into()))?;
+        if !active.insert(event.task_id.clone()) { return Ok((StatusCode::ACCEPTED,"task already active")); }
+    }
+    let task_id=event.task_id.clone();
+    let cloned=state.clone();
+    tokio::spawn(async move {
+        if let Err(e)=execute_task(cloned.clone(),event).await { error!(task=%task_id,error=%e,"Gemini Worker task failed"); }
+        if let Ok(mut active)=cloned.active.lock(){active.remove(&task_id);}
+    });
+    Ok((StatusCode::ACCEPTED,"wake accepted"))
+}
+
+async fn mcp_rpc(state: &AppState, id: u64, method: &str, params: Value, session: Option<&str>) -> Result<(Value, Option<String>)> {
+    let mut req=state.http.post(&state.cfg.front_door_url)
+        .bearer_auth(&state.cfg.front_door_token)
+        .header("accept","application/json, text/event-stream")
+        .json(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+    if let Some(sid)=session { req=req.header("mcp-session-id",sid); }
+    let resp=req.send().await.context("MCP request failed")?;
+    parse_mcp_response(resp).await
+}
+async fn mcp_notify(state: &AppState, method: &str, session: &str) -> Result<()> {
+    let resp=state.http.post(&state.cfg.front_door_url).bearer_auth(&state.cfg.front_door_token)
+        .header("accept","application/json, text/event-stream").header("mcp-session-id",session)
+        .json(&json!({"jsonrpc":"2.0","method":method})).send().await?;
+    if !resp.status().is_success() && resp.status()!=StatusCode::ACCEPTED {return Err(anyhow!("MCP notification HTTP {}",resp.status()));}
+    Ok(())
+}
+async fn parse_mcp_response(resp: Response) -> Result<(Value,Option<String>)> {
+    let status=resp.status();if !status.is_success(){let body=resp.text().await.unwrap_or_default();return Err(anyhow!("MCP HTTP {status}: {}",body.chars().take(500).collect::<String>()));}
+    let sid=resp.headers().get("mcp-session-id").and_then(|v|v.to_str().ok()).map(str::to_owned);
+    let content_type=resp.headers().get("content-type").and_then(|v|v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    let text=resp.text().await?;
+    let value=if content_type.contains("text/event-stream") {
+        let data=text.lines().filter_map(|line|line.strip_prefix("data:")).map(str::trim).filter(|v|!v.is_empty()).last().ok_or_else(||anyhow!("empty MCP event stream"))?;
+        serde_json::from_str(data)?
+    } else {serde_json::from_str(&text)?};
+    if value.get("error").is_some(){return Err(anyhow!("MCP JSON-RPC error: {}",value["error"]));}
+    Ok((value,sid))
+}
+async fn mcp_tool(state: &AppState, name: &str, args: Value) -> Result<Value> {
+    let (init,sid)=mcp_rpc(state,1,"initialize",json!({
+        "protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"bee-gemini-worker","version":"0.1.0"}
+    }),None).await?;
+    let session=sid.ok_or_else(||anyhow!("Front Door did not return an MCP session ID"))?;
+    let _=init;
+    mcp_notify(state,"notifications/initialized",&session).await?;
+    let (response,_)=mcp_rpc(state,2,"tools/call",json!({"name":name,"arguments":args}),Some(&session)).await?;
+    let result=&response["result"];
+    if result["isError"].as_bool()==Some(true) {return Err(anyhow!("MCP tool {name} failed: {}",result["content"]));}
+    if !result["structuredContent"].is_null(){return Ok(result["structuredContent"].clone());}
+    if let Some(text)=result["content"].as_array().and_then(|a|a.first()).and_then(|v|v["text"].as_str()){
+        return serde_json::from_str(text).or_else(|_|Ok(json!({"text":text})));
+    }
+    Ok(result.clone())
+}
+async fn claim_task(state: &AppState, task_id: &str) -> Result<Option<Task>> {
+    let result=mcp_tool(state,"claim_next_task",json!({"task_id":task_id})).await?;
+    let claim:ClaimOutput=serde_json::from_value(result)?;
+    if !claim.found {info!(task=%task_id,message=?claim.message,"wake had no claimable task");return Ok(None);}
+    let task=claim.task.ok_or_else(||anyhow!("Bus reported found=true without task"))?;
+    if task.id!=task_id || task.routing_kind!="participant" || task.recipient_agent_id.as_deref()!=Some(&state.cfg.agent_id) {
+        return Err(anyhow!("Bus returned a task that does not match the wake recipient"));
+    }
+    Ok(Some(task))
+}
+async fn heartbeat(state: &AppState, task: &Task) -> Result<()> {
+    let result=mcp_tool(state,"heartbeat_task",json!({"task_id":task.id,"claim_generation":task.claim_generation})).await?;
+    if result.get("task_id").and_then(Value::as_str)!=Some(task.id.as_str()){return Err(anyhow!("heartbeat response task mismatch"));}
+    Ok(())
+}
+async fn gemini_generate(state: &AppState, task: &Task) -> Result<String> {
+    let url=format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",state.cfg.gemini_model);
+    let response=state.http.post(url).header("x-goog-api-key",&state.cfg.gemini_api_key)
+        .json(&json!({"contents":[{"role":"user","parts":[{"text":task.payload}]}]})).send().await?;
+    let status=response.status();let body:GeminiResponse=response.json().await.context("decode Gemini response")?;
+    if !status.is_success(){return Err(anyhow!("Gemini API returned HTTP {status}: {}",body.error.unwrap_or(Value::Null)));}
+    let text=body.candidates.unwrap_or_default().into_iter().filter_map(|c|c.content)
+        .flat_map(|c|c.parts.unwrap_or_default()).filter_map(|p|p.text).collect::<Vec<_>>().join("\n");
+    if text.trim().is_empty(){return Err(anyhow!("Gemini returned an empty response"));}
+    Ok(text)
+}
+async fn complete(state: &AppState, task: &Task, content: &str, failed: bool) -> Result<()> {
+    let summary=if failed {content.chars().take(500).collect::<String>()} else {content.chars().take(500).collect::<String>()};
+    let artifact=task.artifact_key.clone().unwrap_or_else(||format!("gemini/{}",task.id));
+    let result=mcp_tool(state,"complete_task",json!({
+        "task_id":task.id,"claim_generation":task.claim_generation,"summary":summary,
+        "full_content":content,"artifact_key":artifact,"failed":failed
+    })).await?;
+    if result.get("status").and_then(Value::as_str).is_none(){return Err(anyhow!("Bus completion response has no status"));}
+    Ok(())
+}
+async fn execute_task(state: AppState, event: WakeEnvelope) -> Result<()> {
+    let Some(task)=claim_task(&state,&event.task_id).await? else{return Ok(())};
+    if task.delivery_id.as_deref().unwrap_or("")!=event.delivery_id{return Err(anyhow!("delivery ID mismatch"));}
+    info!(task=%task.id,generation=task.claim_generation,"Gemini Worker claimed task");
+    let model=gemini_generate(&state,&task);
+    tokio::pin!(model);
+    let heartbeat_state=state.clone();let heartbeat_task=Task {
+        id:task.id.clone(),title:task.title.clone(),target_role:task.target_role.clone(),payload:String::new(),
+        artifact_key:task.artifact_key.clone(),routing_kind:task.routing_kind.clone(),
+        recipient_agent_id:task.recipient_agent_id.clone(),delivery_id:task.delivery_id.clone(),claim_generation:task.claim_generation,
+    };
+    let heartbeat_loop=async move {
+        loop {time::sleep(Duration::from_secs(heartbeat_state.cfg.heartbeat_secs.max(10))).await;heartbeat(&heartbeat_state,&heartbeat_task).await?;}
+        #[allow(unreachable_code)] Ok::<(),anyhow::Error>(())
+    };
+    tokio::pin!(heartbeat_loop);
+    let output=tokio::select!{
+        result=&mut model=>result?,
+        hb=&mut heartbeat_loop=>return Err(hb.err().unwrap_or_else(||anyhow!("heartbeat loop ended unexpectedly"))),
+    };
+    complete(&state,&task,&output,false).await
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
+    let cfg=Arc::new(load_config()?);
+    let db=Connection::open(&cfg.wake_db).context("open wake receipt database")?;
+    db.execute("CREATE TABLE IF NOT EXISTS wake_receipts(event_id TEXT PRIMARY KEY,received_at INTEGER NOT NULL)",[])?;
+    let state=AppState{cfg:cfg.clone(),http:Client::builder().timeout(Duration::from_secs(180)).build()?,db:Arc::new(Mutex::new(db)),active:Arc::new(Mutex::new(HashSet::new()))};
+    let app=Router::new().route("/healthz",get(health)).route("/wake",post(receive_wake)).with_state(state);
+    let addr:SocketAddr=cfg.listen.parse().context("LISTEN_ADDR must be a socket address")?;
+    let listener=TcpListener::bind(addr).await?;
+    info!(listen=%addr,agent=%cfg.agent_id,"Gemini Worker listening");
+    axum::serve(listener,app).await?;
+    Ok(())
+}
