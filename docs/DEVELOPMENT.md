@@ -7,6 +7,7 @@ This repository contains three independent Go modules and one Python worker. Run
 - Go versions declared by each module's `go.mod` (use the module-specific version; do not force one toolchain across all modules).
 - Python 3.12 or newer.
 - Make.
+- Rust stable / Cargo for `gemini-worker`.
 
 ## Build and validation
 
