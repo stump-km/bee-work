@@ -48,6 +48,7 @@ func (s *BusStore) leaseNextWake(ctx context.Context, dispatcherID string) (*wak
 	defer s.mu.Unlock()
 	now := s.currentTime()
 	nowStr := formatUTC(now)
+	if _, err := s.db.ExecContext(ctx, `UPDATE wake_outbox SET state='dead_letter',lease_owner='',lease_expires='',last_error='dispatcher lease expired after retry budget',updated_at=? WHERE state='leased' AND lease_expires<=? AND attempts>=8`, nowStr, nowStr); err != nil { return nil, err }
 	cutoff := formatUTC(now.Add(-30 * time.Second))
 	// A 2xx means accepted, not claimed. Reconcile still-claimable tasks after 30s.
 	if _, err := s.db.ExecContext(ctx, `
@@ -89,7 +90,7 @@ func (s *BusStore) leaseNextWake(ctx context.Context, dispatcherID string) (*wak
 
 func (s *BusStore) finishWake(ctx context.Context, dispatcherID string,x *wakeDispatchItem,deliveryErr error,maxAttempts int) {
  s.mu.Lock();defer s.mu.Unlock();now:=formatUTC(s.currentTime())
- if deliveryErr==nil {_,err:=s.db.ExecContext(ctx,`UPDATE wake_outbox SET state='sent',lease_owner='',lease_expires='',last_error='',updated_at=? WHERE event_id=? AND state='leased' AND lease_owner=?`,now,x.EventID,dispatcherID);if err!=nil{log.Printf("wake ack update event=%s: %v",x.EventID,err)};return}
+ if deliveryErr==nil {_,err:=s.db.ExecContext(ctx,`UPDATE wake_outbox SET state='sent',lease_owner='',lease_expires='',last_error='',updated_at=? WHERE event_id=? AND state='leased' AND lease_owner=? AND lease_expires>?`,now,x.EventID,dispatcherID,now);if err!=nil{log.Printf("wake ack update event=%s: %v",x.EventID,err)};return}
  state:="pending";if x.Attempts>=maxAttempts{state="dead_letter"}
  _,err:=s.db.ExecContext(ctx,`UPDATE wake_outbox SET state=?,next_attempt_at=?,lease_owner='',lease_expires='',last_error=?,updated_at=? WHERE event_id=? AND state='leased' AND lease_owner=?`,state,formatUTC(s.currentTime().Add(wakeRetryDelay(x.Attempts))),truncateRunes(deliveryErr.Error(),500),now,x.EventID,dispatcherID)
  if err!=nil{log.Printf("wake retry update event=%s: %v",x.EventID,err)}
