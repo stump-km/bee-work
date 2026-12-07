@@ -47,7 +47,7 @@ The receiver fetches the task from the Bus after authenticating as the registere
 
 - Wake endpoints are provisioned by an administrator in trusted Agent configuration. They are never accepted from team_command input or task payloads.
 - Each Agent has a distinct wake signing secret or asymmetric key identity. Shared global wake secrets are prohibited.
-- Requests are authenticated with a versioned signature over the exact body plus timestamp; receivers enforce a short clock-skew window and deduplicate event_id.
+- Requests are authenticated with a versioned signature over the exact body plus timestamp; receivers enforce a short clock-skew window and persist event receipts for observability. A receipt is not a durable execution lock: process-local active-task coalescing prevents concurrent duplicate work, while the Bus's exact-task claim and lease remain authoritative across restarts and replay.
 - Production deployment uses TLS; private deployments may additionally use mTLS.
 - The dispatcher rejects non-HTTPS public endpoints, loopback/link-local/private destinations unless explicitly allowed by deployment policy, redirects to unapproved hosts, and DNS rebinding/redirect paths. Endpoint validation prevents SSRF.
 - Secrets are stored outside the repository and are never written to logs or task events.
@@ -70,7 +70,7 @@ The adapter receipt is idempotent by event_id. The dispatcher uses bounded expon
 ### 5. Gemini Worker Adapter lifecycle
 
 1. Receive and authenticate the wake envelope.
-2. Persist/deduplicate event_id locally for the configured retention period.
+2. Persist the event receipt for a short observability window and coalesce duplicates while the same task is active in this process. A replay after restart must be allowed to retry the Bus claim; the Bus, not a local receipt table, prevents duplicate effective claims.
 3. Authenticate to Front Door using the Gemini Agent's own least-privilege credential.
 4. Call claim_next_task with its registered Agent ID and role. It must only execute a task actually returned by the Bus.
 5. Verify task ID, recipient Agent ID, delivery ID, and current claim generation.
@@ -85,7 +85,7 @@ The adapter is an Agent runtime, not a proxy that lets ChatGPT call Gemini direc
 ### 6. Duplicate, timeout, and crash semantics
 
 - At-least-once wake delivery is expected. Exactly-once HTTP delivery is neither assumed nor required.
-- Duplicate wake events must not create duplicate tasks or duplicate effective claims.
+- Duplicate wake events must not create duplicate tasks or duplicate effective claims. A duplicate received while the task is active is coalesced locally; a later replay may re-attempt the exact Bus claim so a Worker crash before/after claim can recover after the lease expires.
 - A worker must not automatically replay a model invocation after an ambiguous timeout unless it first re-reads task state and proves that the same claim generation is still current.
 - A process crash leaves the task protected by its lease. After expiry, the Bus reclaims it and increments the generation; stale completions are rejected.
 - Cancellation or reassignment invalidates the old generation. An awakened adapter must re-check claimability before invoking Gemini.
