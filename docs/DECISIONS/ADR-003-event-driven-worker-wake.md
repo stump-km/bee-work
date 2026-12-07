@@ -133,4 +133,4 @@ The Owner selected a self-managed VPS / cloud server. The Bus-side dispatcher ru
 
 ## Acceptance boundary
 
-This ADR records the accepted VPS architecture and the current implementation boundary. The first M3.1–M3.3 implementation is tracked in PR #43. CI passing does not constitute live VPS acceptance. M3.4 is complete only after the Owner-session acceptance matrix in `docs/GEMINI_WORKER_VPS.md` passes against the deployed VPS and a real Gemini request.
+This ADR records the accepted VPS architecture and the current implementation boundary. M3.1–M3.3 and the Worker-side M3.4 integration fixture were merged into `main` in PR #43. CI passing does not constitute live VPS acceptance. M3.4 is complete only after the Owner-session acceptance matrix in `docs/GEMINI_WORKER_VPS.md` passes against the deployed VPS and a real Gemini request.
