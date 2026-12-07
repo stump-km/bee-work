@@ -374,17 +374,26 @@ mod tests {
 
     async fn fake_front_door(
         State(fake): State<FakeFrontDoor>,
+        headers: HeaderMap,
         body: Bytes,
     ) -> axum::response::Response {
         use axum::response::IntoResponse;
         if body.is_empty() {
+            if headers.get("MCP-Protocol-Version").and_then(|v| v.to_str().ok()) != Some(MCP_PROTOCOL_VERSION) {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
             return StatusCode::OK.into_response();
         }
         let request: Value = match serde_json::from_slice(&body) {
             Ok(value) => value,
             Err(_) => return StatusCode::BAD_REQUEST.into_response(),
         };
-        match request["method"].as_str().unwrap_or("") {
+        let method = request["method"].as_str().unwrap_or("");
+        if method != "initialize"
+            && headers.get("MCP-Protocol-Version").and_then(|v| v.to_str().ok()) != Some(MCP_PROTOCOL_VERSION) {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        match method {
             "initialize" => {
                 let mut response = Json(json!({
                     "jsonrpc":"2.0",
