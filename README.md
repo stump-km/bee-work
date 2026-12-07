@@ -31,6 +31,8 @@ claimed, heartbeated and reviewed.
   then fails honestly instead of completing empty. The Front Door token
   and provider key are read at runtime from private files; neither is
   committed.
+- **gemini-worker/** — a Rust, event-driven Gemini Worker for VPS deployment. It accepts signed HTTPS wake envelopes, claims only the named task through Front Door, heartbeats during generation, and completes through the Bus. The Bus remains authoritative; the wake endpoint never receives task payloads or Bus credentials.
+
 - **chat-gateway/** — the chat front end (Go). A small web chat that
   turns each user message into a bus task for a role (`/claude`,
   `/code`, `/research` prefixes, DeepSeek by default), polls the board
@@ -115,3 +117,10 @@ files (`clients.json`, `oauth.json`, `gate.env`, `*.token`, `*.url`,
    on the gate.
 4. This repository is the single canonical source for all four pieces.
 5. Every participant gets a claim/wake path — no task sits unanswered.
+
+
+## Event-driven Gemini Worker (VPS)
+
+The initial implementation is documented in [docs/GEMINI_WORKER_VPS.md](docs/GEMINI_WORKER_VPS.md). It is opt-in per Agent: only recipients with an enabled `agent_wake_configs` row receive durable wake intents. The Bus Dispatcher is enabled with `--wake-dispatch` and requires a per-key signing secret in `BEE_WAKE_SIGNING_KEYS`. The Gemini Worker runs as a separate Rust service behind HTTPS; it receives no Bus token.
+
+The current code provides the durable outbox, bounded retry/dead-letter behavior, signed wake delivery, a Rust receiver, exact-task claim, heartbeat, Gemini API invocation, and fenced completion. Production end-to-end acceptance still requires deployment-specific secrets, a public HTTPS endpoint, Front Door registry provisioning, and a live Gemini request.
