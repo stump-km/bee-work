@@ -110,6 +110,7 @@ func isPublicWakeIP(ip net.IP) bool {
   return false
  }
  blocked := []netip.Prefix{
+  netip.MustParsePrefix("0.0.0.0/8"),   // "this network" / non-routable
   netip.MustParsePrefix("100.64.0.0/10"), // shared address space / CGNAT
   netip.MustParsePrefix("192.0.0.0/24"),  // IETF protocol assignments
   netip.MustParsePrefix("192.0.2.0/24"),  // documentation
