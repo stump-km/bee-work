@@ -42,7 +42,7 @@ sudo install -d -o root -g root -m 0755 /etc/bee-work
 
 ## 2. Provision the Front Door Agent identity
 
-Create a Worker client in the private Front Door registry with a stable Agent ID, role `gemini`, the intended Owner ID, and only these tools: `claim_next_task`, `heartbeat_task`, `complete_task`, and `ping_presence`. The Worker refreshes Owner-scoped presence every 60 seconds while idle; it does not poll for tasks. For example, run the existing Front Door admin CLI on the host (replace the Owner ID and registry paths with the deployment's actual values):
+Create a Worker client in the private Front Door registry with a stable Agent ID, role `gemini`, the intended Owner ID, and only these tools: `claim_next_task`, `heartbeat_task`, `complete_task`, and `ping_presence`. The Worker refreshes Owner-scoped presence every 60 seconds while idle; it does not poll for tasks. Concurrent Gemini executions are bounded by `MAX_CONCURRENT_TASKS` (default 2, allowed range 1–8). When at capacity, the Worker acknowledges the wake but leaves the task pending; Bus reconciliation reissues the wake after the acknowledgement window. For example, run the existing Front Door admin CLI on the host (replace the Owner ID and registry paths with the deployment's actual values):
 
 ```sh
 ./front-door gatectl add gemini-worker \
@@ -119,6 +119,7 @@ GEMINI_API_KEY=REPLACE_WITH_GEMINI_API_KEY
 GEMINI_MODEL=gemini-2.5-flash
 HEARTBEAT_INTERVAL_SECS=300
 PRESENCE_INTERVAL_SECS=60
+MAX_CONCURRENT_TASKS=2
 GEMINI_REQUEST_TIMEOUT_SECS=1800
 WAKE_DB_PATH=/var/lib/bee-work/gemini-worker/wake-receipts.sqlite
 ```
