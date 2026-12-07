@@ -1,10 +1,10 @@
 use anyhow::{anyhow, Context, Result};
-use axum::{body::Bytes, extract::State, http::{HeaderMap, StatusCode}, routing::{get, post}, Json, Router};
+use axum::{body::Bytes, extract::State, http::{HeaderMap, StatusCode}, routing::{get, post}, Router};
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use reqwest::{Client, Response};
 use rusqlite::{params, Connection};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::Sha256;
 use std::{collections::HashSet, env, net::SocketAddr, sync::{Arc, Mutex}, time::Duration};
@@ -272,4 +272,55 @@ async fn main() -> Result<()> {
     info!(listen=%addr,agent=%cfg.agent_id,"Gemini Worker listening");
     axum::serve(listener,app).await?;
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    fn test_config() -> Config {
+        Config {
+            listen: "127.0.0.1:0".into(),
+            key_id: "test-key".into(),
+            wake_secret: vec![7u8; 32],
+            agent_id: "gemini-test".into(),
+            role: "gemini".into(),
+            front_door_url: "http://127.0.0.1:8585/mcp".into(),
+            front_door_token: "test-token".into(),
+            gemini_api_key: "test-api-key".into(),
+            gemini_model: "test-model".into(),
+            heartbeat_secs: 10,
+            wake_db: ":memory:".into(),
+        }
+    }
+
+    #[test]
+    fn wake_signature_accepts_exact_body_and_rejects_tampering() {
+        let cfg = test_config();
+        let timestamp = Utc::now().timestamp().to_string();
+        let body = br#"{"event_id":"wake-1"}"#;
+        let mut mac = HmacSha256::new_from_slice(&cfg.wake_secret).unwrap();
+        mac.update(timestamp.as_bytes());
+        mac.update(b"\\n");
+        mac.update(body);
+        let signature = hex::encode(mac.finalize().into_bytes());
+        let mut headers = HeaderMap::new();
+        headers.insert("x-bee-wake-key-id", HeaderValue::from_static("test-key"));
+        headers.insert("x-bee-wake-timestamp", HeaderValue::from_str(&timestamp).unwrap());
+        headers.insert("x-bee-wake-signature", HeaderValue::from_str(&signature).unwrap());
+        assert!(verify_signature(&cfg, &headers, body).is_ok());
+        assert!(verify_signature(&cfg, &headers, br#"{"event_id":"tampered"}"#).is_err());
+    }
+
+    #[test]
+    fn wake_receipt_is_idempotent_within_dedupe_window() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute("CREATE TABLE wake_receipts(event_id TEXT PRIMARY KEY,received_at INTEGER NOT NULL)",[]).unwrap();
+        let db = Arc::new(Mutex::new(conn));
+        assert!(receipt_once(&db,"event-1").unwrap());
+        assert!(!receipt_once(&db,"event-1").unwrap());
+        assert!(receipt_once(&db,"event-2").unwrap());
+    }
 }
