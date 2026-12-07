@@ -209,7 +209,7 @@ async fn claim_task(state: &AppState, task_id: &str) -> Result<Option<Task>> {
     let claim:ClaimOutput=serde_json::from_value(result)?;
     if !claim.found {info!(task=%task_id,message=?claim.message,"wake had no claimable task");return Ok(None);}
     let task=claim.task.ok_or_else(||anyhow!("Bus reported found=true without task"))?;
-    if task.id!=task_id || task.routing_kind!="participant" || task.recipient_agent_id.as_deref()!=Some(state.cfg.agent_id.as_str()) {
+    if task.id!=task_id || task.routing_kind!="participant" || task.recipient_agent_id.as_deref()!=Some(state.cfg.agent_id.as_str()) || !task.target_role.eq_ignore_ascii_case(&state.cfg.role) {
         return Err(anyhow!("Bus returned a task that does not match the wake recipient"));
     }
     Ok(Some(task))
@@ -243,7 +243,7 @@ async fn complete(state: &AppState, task: &Task, content: &str, failed: bool) ->
 async fn execute_task(state: AppState, event: WakeEnvelope) -> Result<()> {
     let Some(task)=claim_task(&state,&event.task_id).await? else{return Ok(())};
     if task.delivery_id.as_deref().unwrap_or("")!=event.delivery_id{return Err(anyhow!("delivery ID mismatch"));}
-    info!(task=%task.id,generation=task.claim_generation,"Gemini Worker claimed task");
+    info!(task=%task.id,title=%task.title,generation=task.claim_generation,"Gemini Worker claimed task");
     let model=gemini_generate(&state,&task);
     tokio::pin!(model);
     let heartbeat_state=state.clone();let heartbeat_task=Task {
