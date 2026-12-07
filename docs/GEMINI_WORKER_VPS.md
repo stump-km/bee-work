@@ -42,14 +42,14 @@ sudo install -d -o root -g root -m 0755 /etc/bee-work
 
 ## 2. Provision the Front Door Agent identity
 
-Create a Worker client in the private Front Door registry with a stable Agent ID, role `gemini`, the intended Owner ID, and only these tools: `claim_next_task`, `heartbeat_task`, and `complete_task`. For example, run the existing Front Door admin CLI on the host (replace the Owner ID and registry paths with the deployment's actual values):
+Create a Worker client in the private Front Door registry with a stable Agent ID, role `gemini`, the intended Owner ID, and only these tools: `claim_next_task`, `heartbeat_task`, `complete_task`, and `ping_presence`. The Worker refreshes Owner-scoped presence every 60 seconds while idle; it does not poll for tasks. For example, run the existing Front Door admin CLI on the host (replace the Owner ID and registry paths with the deployment's actual values):
 
 ```sh
 ./front-door gatectl add gemini-worker \
   --role gemini \
   --agent-id gemini-agent-1 \
   --owner-id <OWNER_ID> \
-  --tools claim_next_task,heartbeat_task,complete_task
+  --tools claim_next_task,heartbeat_task,complete_task,ping_presence
 ```
 
 The command writes a one-time token file in the registry directory (or the configured token directory). Copy its contents into the private Worker environment file as `FRONT_DOOR_TOKEN`; do not commit the token file. The Worker token must be a dedicated Front Door credential; never give it `MCP_BUS_TOKEN`.
@@ -118,6 +118,7 @@ FRONT_DOOR_TOKEN=REPLACE_WITH_DEDICATED_WORKER_TOKEN
 GEMINI_API_KEY=REPLACE_WITH_GEMINI_API_KEY
 GEMINI_MODEL=gemini-2.5-flash
 HEARTBEAT_INTERVAL_SECS=300
+PRESENCE_INTERVAL_SECS=60
 GEMINI_REQUEST_TIMEOUT_SECS=1800
 WAKE_DB_PATH=/var/lib/bee-work/gemini-worker/wake-receipts.sqlite
 ```
@@ -139,13 +140,14 @@ Before enabling a production Agent, run the Worker-side signed-wake integration 
 Before enabling a production Agent, test:
 
 1. A direct Owner team command creates exactly one delivery, one child task, and one outbox row in a single transaction.
-2. A role/broadcast command creates one independent child task and outbox row per configured event-wake participant; non-event Agents do not receive outbox rows.
-3. A valid wake reaches the Worker and returns HTTP 202; the Worker claims only the named task and verifies Agent and delivery IDs.
-4. The Worker heartbeats during a long model call and completes with the exact claim generation.
-5. Duplicate, malformed, expired, wrong-key, wrong-Agent, and tampered-body wake requests are rejected or idempotently acknowledged as appropriate.
-6. Dispatcher timeout, non-2xx response, process restart, expired dispatcher lease, and dead-letter budget behave as specified.
-7. Kill the Worker during model execution; after the Bus lease expires, dispatcher reconciliation reissues a wake and the next claim generation fences the old attempt.
-8. A stale completion from the previous generation is rejected; a different Owner/Client cannot read the task or artifact.
-9. Verify no prompt, artifact body, Front Door token, Gemini key, or wake secret appears in wake envelopes or logs.
+2. The Worker appears in the intended Owner's roster as available/recently active while its presence heartbeat is healthy; it does not poll the task queue while idle.
+3. A role/broadcast command creates one independent child task and outbox row per configured event-wake participant; non-event Agents do not receive outbox rows.
+4. A valid wake reaches the Worker and returns HTTP 202; the Worker claims only the named task and verifies Agent and delivery IDs.
+5. The Worker heartbeats during a long model call and completes with the exact claim generation.
+6. Duplicate, malformed, expired, wrong-key, wrong-Agent, and tampered-body wake requests are rejected or idempotently acknowledged as appropriate.
+7. Dispatcher timeout, non-2xx response, process restart, expired dispatcher lease, and dead-letter budget behave as specified.
+8. Kill the Worker during model execution; after the Bus lease expires, dispatcher reconciliation reissues a wake and the next claim generation fences the old attempt.
+9. A stale completion from the previous generation is rejected; a different Owner/Client cannot read the task or artifact.
+10. Verify no prompt, artifact body, Front Door token, Gemini key, or wake secret appears in wake envelopes or logs.
 
 M3.4 is accepted only after this matrix passes on the actual VPS with the real Front Door registry and an Owner MCP session. A local unit test or a successful build is not a substitute.
