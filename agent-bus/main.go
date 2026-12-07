@@ -1509,6 +1509,8 @@ func main() {
 	dbPath := flag.String("db", "./agent_bus.db", "SQLite 数据库文件路径")
 	leaseSec := flag.Int("lease-sec", 900, "任务认领租约超时秒数（超时未续约或完成会自动回退为 pending）")
 	authToken := flag.String("token", os.Getenv("MCP_BUS_TOKEN"), "可选：HTTP Bearer Token（也可通过 MCP_BUS_TOKEN 环境变量传入）")
+	wakeDispatch := flag.Bool("wake-dispatch", false, "enable durable event-wake dispatcher")
+	wakeDispatcherID := flag.String("wake-dispatcher-id", "bus-wake-dispatcher", "stable dispatcher identity for outbox leases")
 	flag.Parse()
 
 	if *leaseSec <= 0 {
@@ -1523,6 +1525,10 @@ func main() {
 		log.Fatalf("init store error: %v", err)
 	}
 	defer func() { _ = store.Close() }()
+	if *wakeDispatch {
+		if strings.TrimSpace(*wakeDispatcherID) == "" { log.Fatal("wake dispatcher identity must not be empty") }
+		go store.runWakeDispatcher(context.Background(), *wakeDispatcherID)
+	}
 
 	if *httpAddr != "" {
 		mcpHandler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
