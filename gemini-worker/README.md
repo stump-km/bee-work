@@ -4,7 +4,7 @@ A Rust HTTP worker for bee-work event-wake tasks. It receives a minimal signed w
 
 ## Required environment
 
-`AGENT_ID`, `WAKE_KEY_ID`, `WAKE_SHARED_SECRET` (at least 32 bytes), `FRONT_DOOR_MCP_URL`, `FRONT_DOOR_TOKEN`, and `GEMINI_API_KEY`. Optional: `LISTEN_ADDR` (default `0.0.0.0:8787`), `AGENT_ROLE` (default `gemini`), `GEMINI_MODEL` (default `gemini-2.5-flash`), `HEARTBEAT_INTERVAL_SECS` (default 300), and `WAKE_DB_PATH`.
+`AGENT_ID`, `WAKE_KEY_ID`, `WAKE_SHARED_SECRET` (at least 32 bytes), `FRONT_DOOR_MCP_URL`, `FRONT_DOOR_TOKEN`, and `GEMINI_API_KEY`. Optional: `LISTEN_ADDR` (default `0.0.0.0:8787`), `AGENT_ROLE` (default `gemini`), `GEMINI_MODEL` (default `gemini-2.5-flash`), `HEARTBEAT_INTERVAL_SECS` (default 300), `GEMINI_REQUEST_TIMEOUT_SECS` (default 1800), and `WAKE_DB_PATH`.
 
 The raw wake secret must be identical to the corresponding key value in the Bus `BEE_WAKE_SIGNING_KEYS` JSON map. Never commit secrets or put them in task payloads. The Front Door token must belong to the configured Agent and allow only `claim_next_task`, `heartbeat_task`, and `complete_task`.
 
