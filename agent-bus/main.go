@@ -302,6 +302,10 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("normalize lease timestamps: %w", err)
 	}
+	if err := ensureWakeOutboxSchema(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("initialize wake outbox schema: %w", err)
+	}
 
 	return &BusStore{
 		db:          db,
