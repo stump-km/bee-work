@@ -113,9 +113,3 @@ jobs:
       - name: Test Gemini Worker
         working-directory: gemini-worker
         run: cargo test
-      - name: Upload resolved Cargo lockfile for initial pinning
-        uses: actions/upload-artifact@v4
-        with:
-          name: gemini-worker-cargo-lock
-          path: gemini-worker/Cargo.lock
-          if-no-files-found: error
