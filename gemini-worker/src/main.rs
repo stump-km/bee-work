@@ -12,6 +12,7 @@ use tokio::{net::TcpListener, time};
 use tracing::{error, info};
 
 type HmacSha256 = Hmac<Sha256>;
+const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
 #[derive(Clone)]
 struct Config {
@@ -171,13 +172,16 @@ async fn mcp_rpc(state: &AppState, id: u64, method: &str, params: Value, session
         .bearer_auth(&state.cfg.front_door_token)
         .header("accept","application/json, text/event-stream")
         .json(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
-    if let Some(sid)=session { req=req.header("mcp-session-id",sid); }
+    if let Some(sid)=session {
+        req=req.header("mcp-session-id",sid).header("MCP-Protocol-Version",MCP_PROTOCOL_VERSION);
+    }
     let resp=req.send().await.context("MCP request failed")?;
     parse_mcp_response(resp).await
 }
 async fn mcp_notify(state: &AppState, method: &str, session: &str) -> Result<()> {
     let resp=state.http.post(&state.cfg.front_door_url).bearer_auth(&state.cfg.front_door_token)
         .header("accept","application/json, text/event-stream").header("mcp-session-id",session)
+        .header("MCP-Protocol-Version",MCP_PROTOCOL_VERSION)
         .json(&json!({"jsonrpc":"2.0","method":method})).send().await?;
     if !resp.status().is_success() && resp.status()!=StatusCode::ACCEPTED {return Err(anyhow!("MCP notification HTTP {}",resp.status()));}
     Ok(())
@@ -198,11 +202,12 @@ async fn close_mcp_session(state: &AppState, session: &str) {
     let _ = state.http.delete(&state.cfg.front_door_url)
         .bearer_auth(&state.cfg.front_door_token)
         .header("mcp-session-id", session)
+        .header("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)
         .send().await;
 }
 async fn mcp_tool(state: &AppState, name: &str, args: Value) -> Result<Value> {
     let (init,sid)=mcp_rpc(state,1,"initialize",json!({
-        "protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"bee-gemini-worker","version":"0.1.0"}
+        "protocolVersion":MCP_PROTOCOL_VERSION,"capabilities":{},"clientInfo":{"name":"bee-gemini-worker","version":"0.1.0"}
     }),None).await?;
     let session=sid.ok_or_else(||anyhow!("Front Door did not return an MCP session ID"))?;
     let _=init;
