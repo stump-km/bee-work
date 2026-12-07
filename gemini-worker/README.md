@@ -12,8 +12,8 @@ The raw wake secret must be identical to the corresponding key value in the Bus 
 
 ```sh
 cd gemini-worker
-cargo test --locked
-cargo build --release --locked
+cargo test
+cargo build --release
 ```
 
 Run behind a TLS reverse proxy. Expose only `POST /wake` and `GET /healthz`; do not expose the Bus HTTP listener publicly. The reverse proxy must preserve the exact request body and the three `X-Bee-Wake-* ` headers. Use a dedicated Unix user and a private data directory for `wake-receipts.sqlite`.
