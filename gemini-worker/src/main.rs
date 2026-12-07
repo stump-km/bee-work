@@ -26,6 +26,7 @@ struct Config {
     gemini_api_base_url: String,
     gemini_model: String,
     heartbeat_secs: u64,
+    presence_secs: u64,
     gemini_timeout_secs: u64,
     wake_db: String,
 }
@@ -100,6 +101,7 @@ fn load_config() -> Result<Config> {
         gemini_api_base_url: env::var("GEMINI_API_BASE_URL").unwrap_or_else(|_| "https://generativelanguage.googleapis.com/v1beta/models".into()),
         gemini_model: env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".into()),
         heartbeat_secs: env::var("HEARTBEAT_INTERVAL_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(300),
+        presence_secs: env::var("PRESENCE_INTERVAL_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60).clamp(30, 90),
         gemini_timeout_secs: env::var("GEMINI_REQUEST_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(1800).max(60),
         wake_db: env::var("WAKE_DB_PATH").unwrap_or_else(|_| "./wake-receipts.sqlite".into()),
     })
@@ -229,6 +231,18 @@ async fn claim_task(state: &AppState, task_id: &str) -> Result<Option<Task>> {
     }
     Ok(Some(task))
 }
+async fn presence_loop(state: AppState) {
+    loop {
+        if let Err(err) = mcp_tool(&state, "ping_presence", json!({
+            "role": state.cfg.role,
+            "note": "event-wake idle",
+        })).await {
+            error!(agent=%state.cfg.agent_id,error=%err,"Gemini Worker presence refresh failed");
+        }
+        time::sleep(Duration::from_secs(state.cfg.presence_secs)).await;
+    }
+}
+
 async fn heartbeat(state: &AppState, task: &Task) -> Result<()> {
     let result=mcp_tool(state,"heartbeat_task",json!({"task_id":task.id,"claim_generation":task.claim_generation})).await?;
     if result.get("task_id").and_then(Value::as_str)!=Some(task.id.as_str()){return Err(anyhow!("heartbeat response task mismatch"));}
@@ -292,6 +306,8 @@ async fn main() -> Result<()> {
     let db=Connection::open(&cfg.wake_db).context("open wake receipt database")?;
     db.execute("CREATE TABLE IF NOT EXISTS wake_receipts(event_id TEXT PRIMARY KEY,received_at INTEGER NOT NULL)",[])?;
     let state=AppState{cfg:cfg.clone(),http:Client::builder().timeout(Duration::from_secs(30)).build()?,gemini_http:Client::builder().timeout(Duration::from_secs(cfg.gemini_timeout_secs)).build()?,db:Arc::new(Mutex::new(db)),active:Arc::new(Mutex::new(HashSet::new()))};
+    let presence_state = state.clone();
+    tokio::spawn(presence_loop(presence_state));
     let app=Router::new().route("/healthz",get(health)).route("/wake",post(receive_wake)).layer(DefaultBodyLimit::max(64*1024)).with_state(state);
     let addr:SocketAddr=cfg.listen.parse().context("LISTEN_ADDR must be a socket address")?;
     let listener=TcpListener::bind(addr).await?;
@@ -320,6 +336,7 @@ mod tests {
             gemini_api_base_url: "https://generativelanguage.googleapis.com/v1beta/models".into(),
             gemini_model: "test-model".into(),
             heartbeat_secs: 10,
+            presence_secs: 60,
             gemini_timeout_secs: 60,
             wake_db: ":memory:".into(),
         }
