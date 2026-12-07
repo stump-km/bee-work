@@ -110,7 +110,7 @@ fn verify_signature(cfg: &Config, headers: &HeaderMap, body: &[u8]) -> Result<()
     if key_id != cfg.key_id { return Err(anyhow!("unknown key id")); }
     let timestamp = headers.get("x-bee-wake-timestamp").and_then(|v| v.to_str().ok()).ok_or_else(||anyhow!("missing timestamp"))?;
     let unix: i64 = timestamp.parse().context("invalid timestamp")?;
-    if (Utc::now().timestamp() - unix).abs() > 300 { return Err(anyhow!("wake timestamp outside allowed clock skew")); }
+    if Utc::now().timestamp().abs_diff(unix) > 300 { return Err(anyhow!("wake timestamp outside allowed clock skew")); }
     let signature = headers.get("x-bee-wake-signature").and_then(|v| v.to_str().ok()).ok_or_else(||anyhow!("missing signature"))?;
     let provided = hex::decode(signature).context("invalid signature encoding")?;
     let mut mac = HmacSha256::new_from_slice(&cfg.wake_secret)?;
