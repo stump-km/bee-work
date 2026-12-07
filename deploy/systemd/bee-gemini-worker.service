@@ -1,0 +1,24 @@
+[Unit]
+Description=bee-work Gemini Worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bee-worker
+Group=bee-worker
+WorkingDirectory=/opt/bee-work/gemini-worker
+EnvironmentFile=/etc/bee-work/gemini-worker.env
+ExecStart=/opt/bee-work/bin/bee-gemini-worker
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/bee-work/gemini-worker
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

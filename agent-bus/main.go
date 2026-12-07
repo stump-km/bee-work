@@ -302,6 +302,10 @@ func NewBusStore(dbPath string, leaseTTL time.Duration) (*BusStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("normalize lease timestamps: %w", err)
 	}
+	if err := ensureWakeOutboxSchema(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("initialize wake outbox schema: %w", err)
+	}
 
 	return &BusStore{
 		db:          db,
@@ -596,6 +600,7 @@ type PostTaskOutput struct {
 type ClaimTaskInput struct {
 	Role    string `json:"role" jsonschema:"当前 Agent 承担的角色"`
 	AgentID string `json:"agent_id" jsonschema:"当前 Agent 唯一实例 ID"`
+	TaskID  string `json:"task_id,omitempty" jsonschema:"可选：仅认领指定的定向任务"`
 }
 
 type ClaimTaskOutput struct {
@@ -965,10 +970,10 @@ func buildServer(store *BusStore) *mcp.Server {
 			WHERE status = 'pending' AND (
 				(routing_kind = 'role_queue' AND target_role = ?) OR
 				(routing_kind = 'participant' AND recipient_agent_id = ? AND target_role = ?)
-			)
+			) AND (? = '' OR (id = ? AND routing_kind = 'participant' AND recipient_agent_id = ?))
 			ORDER BY seq ASC
 			LIMIT 1
-		`, role, agentID, role).Scan(
+		`, role, agentID, role, strings.TrimSpace(in.TaskID), strings.TrimSpace(in.TaskID), agentID).Scan(
 			&t.ID, &t.SessionID, &t.OwnerID, &t.ClientID, &t.Title, &t.TargetRole, &t.Payload,
 			&t.CreatedBy, &t.ClaimedBy, &t.Status, &t.Summary,
 			&t.ArtifactKey, &t.RoutingKind, &t.RecipientAgentID, &t.ParentRequestID, &t.DeliveryID,
@@ -1505,6 +1510,8 @@ func main() {
 	dbPath := flag.String("db", "./agent_bus.db", "SQLite 数据库文件路径")
 	leaseSec := flag.Int("lease-sec", 900, "任务认领租约超时秒数（超时未续约或完成会自动回退为 pending）")
 	authToken := flag.String("token", os.Getenv("MCP_BUS_TOKEN"), "可选：HTTP Bearer Token（也可通过 MCP_BUS_TOKEN 环境变量传入）")
+	wakeDispatch := flag.Bool("wake-dispatch", false, "enable durable event-wake dispatcher")
+	wakeDispatcherID := flag.String("wake-dispatcher-id", "bus-wake-dispatcher", "stable dispatcher identity for outbox leases")
 	flag.Parse()
 
 	if *leaseSec <= 0 {
@@ -1519,6 +1526,11 @@ func main() {
 		log.Fatalf("init store error: %v", err)
 	}
 	defer func() { _ = store.Close() }()
+	if *wakeDispatch {
+		if strings.TrimSpace(*wakeDispatcherID) == "" { log.Fatal("wake dispatcher identity must not be empty") }
+		host, _ := os.Hostname()
+		go store.runWakeDispatcher(context.Background(), fmt.Sprintf("%s-%s-%d", *wakeDispatcherID, host, os.Getpid()))
+	}
 
 	if *httpAddr != "" {
 		mcpHandler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {

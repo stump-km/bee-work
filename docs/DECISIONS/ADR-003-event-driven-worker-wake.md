@@ -47,7 +47,7 @@ The receiver fetches the task from the Bus after authenticating as the registere
 
 - Wake endpoints are provisioned by an administrator in trusted Agent configuration. They are never accepted from team_command input or task payloads.
 - Each Agent has a distinct wake signing secret or asymmetric key identity. Shared global wake secrets are prohibited.
-- Requests are authenticated with a versioned signature over the exact body plus timestamp; receivers enforce a short clock-skew window and deduplicate event_id.
+- Requests are authenticated with a versioned signature over the exact body plus timestamp; receivers enforce a short clock-skew window and persist event receipts for observability. A receipt is not a durable execution lock: process-local active-task coalescing prevents concurrent duplicate work, while the Bus's exact-task claim and lease remain authoritative across restarts and replay.
 - Production deployment uses TLS; private deployments may additionally use mTLS.
 - The dispatcher rejects non-HTTPS public endpoints, loopback/link-local/private destinations unless explicitly allowed by deployment policy, redirects to unapproved hosts, and DNS rebinding/redirect paths. Endpoint validation prevents SSRF.
 - Secrets are stored outside the repository and are never written to logs or task events.
@@ -65,27 +65,28 @@ pending -> leased -> sent
 pending/leased/sent -> dead_letter (retry budget exhausted)
 ~~~
 
-The adapter receipt is idempotent by event_id. The dispatcher uses bounded exponential backoff with jitter, a maximum attempt count, and a visible dead-letter state. A Bus-side reconciliation pass reissues a wake when a task remains claimable after the acknowledgement window, even if an earlier HTTP request was accepted. A reconciliation process reissues a wake when a task remains pending beyond its wake deadline, even if an earlier HTTP request was accepted. Reconciliation is based on Bus task state, not on trusting the adapter HTTP 2xx response.
+Receipt persistence is idempotent by event_id, but the receipt does not permanently suppress execution: a replay may re-attempt the exact Bus claim after restart. The dispatcher uses bounded exponential backoff with jitter, a maximum attempt count, and a visible dead-letter state. A Worker capacity response (HTTP 429) defers the row for 30 seconds without consuming a delivery attempt. A Bus-side reconciliation pass reissues a wake when a task remains claimable after the acknowledgement window, even if an earlier HTTP request was accepted. A reconciliation process reissues a wake when a task remains pending beyond its wake deadline, even if an earlier HTTP request was accepted. Reconciliation is based on Bus task state, not on trusting the adapter HTTP 2xx response.
 
 ### 5. Gemini Worker Adapter lifecycle
 
 1. Receive and authenticate the wake envelope.
-2. Persist/deduplicate event_id locally for the configured retention period.
+2. Persist the event receipt for a short observability window and coalesce duplicates while the same task is active in this process. A replay after restart must be allowed to retry the Bus claim; the Bus, not a local receipt table, prevents duplicate effective claims.
 3. Authenticate to Front Door using the Gemini Agent's own least-privilege credential.
-4. Call claim_next_task with its registered Agent ID and role. It must only execute a task actually returned by the Bus.
-5. Verify task ID, recipient Agent ID, delivery ID, and current claim generation.
-6. Retrieve only the context/artifacts explicitly authorized for this task.
-7. Start a heartbeat loop while Gemini is executing. Stop execution if heartbeat reports lease expiry, generation mismatch, cancellation, or loss of ownership.
-8. Invoke the configured Gemini API (Gemini Developer API or Vertex AI, selected by deployment configuration).
-9. Commit the result through complete_task using the exact claim generation. Completion remains the only authoritative success signal.
-10. Release runtime resources and report telemetry without exposing prompt content or credentials.
+4. Register and refresh Owner-scoped presence through `ping_presence`, including while idle. This is a presence heartbeat, not task polling, and keeps the event-wake Agent selectable in the Owner roster.
+5. Call claim_next_task with its registered Agent ID and role. It must only execute a task actually returned by the Bus.
+6. Verify task ID, recipient Agent ID, delivery ID, and current claim generation.
+7. Retrieve only the context/artifacts explicitly authorized for this task.
+8. Start a heartbeat loop while Gemini is executing. Stop execution if heartbeat reports lease expiry, generation mismatch, cancellation, or loss of ownership.
+9. Invoke the configured Gemini API (Gemini Developer API or Vertex AI, selected by deployment configuration).
+10. Commit the result through complete_task using the exact claim generation. Completion remains the only authoritative success signal.
+11. Release runtime resources and report telemetry without exposing prompt content or credentials.
 
 The adapter is an Agent runtime, not a proxy that lets ChatGPT call Gemini directly. It has its own identity, credential, role/skills declaration, and private runtime configuration.
 
 ### 6. Duplicate, timeout, and crash semantics
 
 - At-least-once wake delivery is expected. Exactly-once HTTP delivery is neither assumed nor required.
-- Duplicate wake events must not create duplicate tasks or duplicate effective claims.
+- Duplicate wake events must not create duplicate tasks or duplicate effective claims. A duplicate received while the task is active is coalesced locally; a later replay may re-attempt the exact Bus claim so a Worker crash before/after claim can recover after the lease expires.
 - A worker must not automatically replay a model invocation after an ambiguous timeout unless it first re-reads task state and proves that the same claim generation is still current.
 - A process crash leaves the task protected by its lease. After expiry, the Bus reclaims it and increments the generation; stale completions are rejected.
 - Cancellation or reassignment invalidates the old generation. An awakened adapter must re-check claimability before invoking Gemini.

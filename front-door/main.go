@@ -246,6 +246,7 @@ type PostTaskOutput struct {
 type ClaimTaskInput struct {
 	Role    string `json:"role" jsonschema:"当前 Agent 承担的角色"`
 	AgentID string `json:"agent_id" jsonschema:"当前 Agent 唯一实例 ID"`
+	TaskID  string `json:"task_id,omitempty" jsonschema:"可选：仅认领指定的定向任务"`
 }
 
 type ClaimTaskOutput struct {
