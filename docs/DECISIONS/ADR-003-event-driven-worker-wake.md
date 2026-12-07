@@ -1,6 +1,6 @@
 # ADR-003: Event-driven Worker wake and Gemini adapter
 
-- **Status:** proposed for implementation
+- **Status:** accepted — VPS deployment
 - **Date:** 2026-12-07
 - **Scope:** Durable task wake-up, external Worker activation, and Gemini execution
 - **Related decisions:** ADR-002 (hybrid collaboration and authorized Lead Agent delegation)
@@ -65,7 +65,7 @@ pending -> leased -> sent
 pending/leased/sent -> dead_letter (retry budget exhausted)
 ~~~
 
-The adapter receipt is idempotent by event_id. The dispatcher uses bounded exponential backoff with jitter, a maximum attempt count, and a visible dead-letter state. A reconciliation process reissues a wake when a task remains pending beyond its wake deadline, even if an earlier HTTP request was accepted. Reconciliation is based on Bus task state, not on trusting the adapter HTTP 2xx response.
+The adapter receipt is idempotent by event_id. The dispatcher uses bounded exponential backoff with jitter, a maximum attempt count, and a visible dead-letter state. A Bus-side reconciliation pass reissues a wake when a task remains claimable after the acknowledgement window, even if an earlier HTTP request was accepted. A reconciliation process reissues a wake when a task remains pending beyond its wake deadline, even if an earlier HTTP request was accepted. Reconciliation is based on Bus task state, not on trusting the adapter HTTP 2xx response.
 
 ### 5. Gemini Worker Adapter lifecycle
 
@@ -102,19 +102,19 @@ The Lead Agent may reassign work only when an explicit authorization grant permi
 ### M3.1 — Durable wake intent
 - Add versioned wake_outbox schema and migration.
 - Insert wake intent in the same transaction as targeted task/delivery creation.
-- Add indexes for due-state scans and a bounded outbox claim/lease API.
-- Add tests for atomic rollback, concurrent dispatchers, lease expiry, and duplicate event handling.
+- Add indexes for due-state scans and an atomic SQLite claim/lease primitive.
+- Test atomic rollback, lease recovery, retry fencing, and exact-task claim behavior.
 
 ### M3.2 — Wake Dispatcher
-- Implement a separately deployable dispatcher.
-- Claim due outbox records, resolve the registered endpoint, sign the envelope, deliver with bounded timeout, and record acknowledgement/retry/dead-letter state.
-- Add SSRF, signature, replay, redirect, and endpoint-rotation tests.
-- Keep the Bus private; dispatcher uses a dedicated service identity and Front Door allowlist.
+- Initial VPS implementation runs as an optional Bus-side dispatcher mode in the existing Bus binary (`--wake-dispatch`) and shares the local SQLite database. It is not a separate network service and exposes no new public API.
+- Claim due outbox records with a conditional SQLite update, resolve the trusted endpoint configuration, sign the envelope, deliver with bounded timeout, and record acknowledgement/retry/dead-letter state.
+- Require HTTPS, reject private/loopback/link-local DNS answers and redirects, pin the resolved public address, and use a per-key runtime signing-secret map.
+- The Bus and dispatcher therefore share one host/process trust boundary in this deployment. A separate dispatcher identity/service can be introduced later if the storage/API boundary is refactored.
 
 ### M3.3 — Rust Gemini Worker Adapter
-- Add a Rust adapter with an authenticated wake receiver and Gemini provider client.
-- Support Gemini Developer API and Vertex AI through explicit provider configuration; do not hard-code provider credentials.
-- Claim, heartbeat, execute, complete, and graceful shutdown are tested against the local deterministic worker fixture before live Gemini credentials are enabled.
+- Add a Rust adapter with an authenticated wake receiver and Gemini Developer API client; credentials are runtime-only.
+- Claim the exact task ID, verify recipient and delivery, heartbeat during generation, and complete/fail with the exact claim generation.
+- Vertex AI, graceful shutdown, and fully automated local Bus-to-Worker fixture coverage remain follow-up work.
 - No new Python implementation is introduced for the Gemini adapter.
 
 ### M3.4 — End-to-end acceptance
@@ -126,16 +126,10 @@ The Lead Agent may reassign work only when an explicit authorization grant permi
 - Kill the adapter during model execution and prove lease expiry/reclaim and stale-generation fencing.
 - Verify other Owners, Clients, and Agents cannot inspect the task, wake endpoint, or credentials.
 
-## Open deployment decision
+## Deployment decision — VPS
 
-The protocol and Bus design are provider-neutral. The concrete wake transport and runtime packaging depend on where the Gemini adapter will run:
-
-- **Cloud Run Job / Cloud Run service:** dispatcher invokes a private authenticated HTTPS endpoint or cloud job trigger; Google workload identity is preferred over long-lived service-account keys.
-- **User-controlled VPS:** dispatcher sends a signed HTTPS wake request to a small Rust service that starts one bounded execution process.
-- **Local desktop:** a local wake agent must be reachable through a secure relay or outbound persistent channel; a machine that is powered off cannot be woken by an application-level event.
-
-Do not select a transport or claim end-to-end wake capability until the deployment target is chosen and tested.
+The Owner selected a self-managed VPS / cloud server. The Bus-side dispatcher runs with `--wake-dispatch`; the Rust Gemini Worker runs as a separate systemd service behind a public HTTPS reverse proxy. The Worker connects to Front Door with its own Agent-bound token. Signing secrets and the Gemini API key remain in private runtime environment files. See `docs/GEMINI_WORKER_VPS.md` for the deployment contract.
 
 ## Acceptance boundary
 
-This ADR records the architecture decision and implementation contract. It does not claim that wake delivery, Gemini execution, or end-to-end result return is already implemented. M3 is complete only after the integration tests above pass.
+This ADR records the accepted VPS architecture and the current implementation boundary. The first M3.1–M3.3 implementation is tracked in PR #43. CI passing does not constitute live VPS acceptance. M3.4 is complete only after the Owner-session acceptance matrix in `docs/GEMINI_WORKER_VPS.md` passes against the deployed VPS and a real Gemini request.
