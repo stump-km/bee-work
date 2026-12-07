@@ -259,7 +259,7 @@ async fn complete(state: &AppState, task: &Task, content: &str, failed: bool) ->
 async fn execute_task(state: AppState, event: WakeEnvelope) -> Result<()> {
     let Some(task)=claim_task(&state,&event.task_id).await? else{return Ok(())};
     if task.delivery_id.as_deref().unwrap_or("")!=event.delivery_id{return Err(anyhow!("delivery ID mismatch"));}
-    info!(task=%task.id,title=%task.title,generation=task.claim_generation,"Gemini Worker claimed task");
+    info!(task=%task.id,generation=task.claim_generation,"Gemini Worker claimed task");
     let model=gemini_generate(&state,&task);
     tokio::pin!(model);
     let heartbeat_state=state.clone();let heartbeat_task=Task {
