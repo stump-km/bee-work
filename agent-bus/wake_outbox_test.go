@@ -149,3 +149,24 @@ func TestWakeEndpointAddressValidationRejectsSpecialUseRanges(t *testing.T) {
   })
  }
 }
+
+
+func TestCapacityDeferralDoesNotConsumeWakeRetryBudget(t *testing.T) {
+ store := newTestStore(t, time.Minute)
+ now := formatUTC(time.Now().UTC())
+ if _, err := store.db.Exec(`INSERT INTO agent_wake_configs(agent_id,endpoint_url,key_id,enabled,created_at,updated_at) VALUES('gemini-1','https://worker.example/wake','key-1',1,?,?)`, now, now); err != nil { t.Fatal(err) }
+ _, deliveries, err := store.createTeamRequest(context.Background(), CreateTeamRequestInput{
+  OwnerID:"owner", ClientID:"client", SessionID:"session", Instruction:"capacity defer",
+  DispatchMode:"direct", Recipients:[]TeamParticipant{{AgentID:"gemini-1",Role:"gemini"}},
+ })
+ if err != nil { t.Fatal(err) }
+ item, err := store.leaseNextWake(context.Background(),"dispatcher")
+ if err != nil || item == nil { t.Fatalf("lease: item=%+v err=%v",item,err) }
+ if item.TaskID != deliveries[0].ChildTaskID || item.Attempts != 1 { t.Fatalf("unexpected lease: %+v",item) }
+ store.finishWake(context.Background(),"dispatcher",item,errWakeDeferred,8)
+ var state, owner, nextAttempt string
+ var attempts int
+ if err := store.db.QueryRow(`SELECT state,attempts,lease_owner,next_attempt_at FROM wake_outbox WHERE event_id=?`,item.EventID).Scan(&state,&attempts,&owner,&nextAttempt); err != nil { t.Fatal(err) }
+ if state != "pending" || attempts != 0 || owner != "" { t.Fatalf("capacity deferral consumed retry or retained lease: state=%s attempts=%d owner=%q",state,attempts,owner) }
+ if nextAttempt <= formatUTC(time.Now().UTC()) { t.Fatalf("capacity deferral did not schedule a future retry: %s",nextAttempt) }
+}
