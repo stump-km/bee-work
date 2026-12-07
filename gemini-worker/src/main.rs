@@ -235,7 +235,7 @@ async fn presence_loop(state: AppState) {
     loop {
         if let Err(err) = mcp_tool(&state, "ping_presence", json!({
             "role": state.cfg.role,
-            "note": "event-wake idle",
+            "note": "event-wake service",
         })).await {
             error!(agent=%state.cfg.agent_id,error=%err,"Gemini Worker presence refresh failed");
         }
