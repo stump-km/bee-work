@@ -43,18 +43,50 @@ func (s *BusStore) runWakeDispatcher(ctx context.Context, dispatcherID string) {
   }
  } }
 }
-func (s *BusStore) leaseNextWake(ctx context.Context, dispatcherID string)(*wakeDispatchItem,error) {
- s.mu.Lock();defer s.mu.Unlock();now:=s.currentTime();nowStr:=formatUTC(now);cutoff:=formatUTC(now.Add(-30*time.Second))
- // A 2xx means accepted, not claimed. Reconcile still-pending tasks after 30s.
- if _,err:=s.db.ExecContext(ctx,`UPDATE wake_outbox SET state=CASE WHEN attempts>=8 THEN 'dead_letter' ELSE 'pending' END,next_attempt_at=?,last_error='reconciled: task remains claimable after wake acknowledgement',updated_at=? WHERE state='sent' AND updated_at<? AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=wake_outbox.task_id AND (t.status='pending' OR (t.status='in_progress' AND t.lease_expires!='' AND t.lease_expires<=?)))`,nowStr,nowStr,cutoff,nowStr);err!=nil{return nil,err}
- tx,err:=s.db.BeginTx(ctx,nil);if err!=nil{return nil,err};defer func(){_=tx.Rollback()}()
- var x wakeDispatchItem
- err=tx.QueryRowContext(ctx,`SELECT w.event_id,w.agent_id,w.task_id,w.delivery_id,c.endpoint_url,c.key_id,w.attempts FROM wake_outbox w JOIN agent_wake_configs c ON c.agent_id=w.agent_id WHERE c.enabled=1 AND ((w.state='pending' AND w.next_attempt_at<=?) OR (w.state='leased' AND w.lease_expires<=?)) ORDER BY w.next_attempt_at,w.created_at LIMIT 1`,nowStr,nowStr).Scan(&x.EventID,&x.AgentID,&x.TaskID,&x.DeliveryID,&x.EndpointURL,&x.KeyID,&x.Attempts)
- if errors.Is(err,sql.ErrNoRows){return nil,nil};if err!=nil{return nil,err}
- res,err:=tx.ExecContext(ctx,`UPDATE wake_outbox SET state='leased',lease_owner=?,lease_expires=?,attempts=attempts+1,updated_at=? WHERE event_id=? AND ((state='pending' AND next_attempt_at<=?) OR (state='leased' AND lease_expires<=?))`,dispatcherID,formatUTC(now.Add(30*time.Second)),nowStr,x.EventID,nowStr,nowStr)
- if err!=nil{return nil,err};n,err:=res.RowsAffected();if err!=nil{return nil,err};if n!=1{return nil,nil};x.Attempts++
- if err:=tx.Commit();err!=nil{return nil,err};return &x,nil
+func (s *BusStore) leaseNextWake(ctx context.Context, dispatcherID string) (*wakeDispatchItem, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.currentTime()
+	nowStr := formatUTC(now)
+	cutoff := formatUTC(now.Add(-30 * time.Second))
+	// A 2xx means accepted, not claimed. Reconcile still-claimable tasks after 30s.
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE wake_outbox
+		SET state=CASE WHEN attempts>=8 THEN 'dead_letter' ELSE 'pending' END,
+		    next_attempt_at=?, last_error='reconciled: task remains claimable after wake acknowledgement', updated_at=?
+		WHERE state='sent' AND updated_at<?
+		  AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=wake_outbox.task_id
+		    AND (t.status='pending' OR (t.status='in_progress' AND t.lease_expires!='' AND t.lease_expires<=?)))
+	`, nowStr, nowStr, cutoff, nowStr); err != nil {
+		return nil, err
+	}
+	// One conditional UPDATE ... RETURNING is the cross-process lease primitive.
+	// Competing dispatcher processes cannot both lease the same outbox row.
+	var item wakeDispatchItem
+	err := s.db.QueryRowContext(ctx, `
+		UPDATE wake_outbox
+		SET state='leased', lease_owner=?, lease_expires=?, attempts=attempts+1, updated_at=?
+		WHERE event_id=(
+			SELECT w.event_id FROM wake_outbox w
+			JOIN agent_wake_configs c ON c.agent_id=w.agent_id
+			WHERE c.enabled=1 AND (
+				(w.state='pending' AND w.next_attempt_at<=?) OR
+				(w.state='leased' AND w.lease_expires<=?)
+			)
+			ORDER BY w.next_attempt_at,w.created_at LIMIT 1
+		)
+		AND ((state='pending' AND next_attempt_at<=?) OR (state='leased' AND lease_expires<=?))
+		RETURNING event_id,agent_id,task_id,delivery_id,attempts
+	`, dispatcherID, formatUTC(now.Add(30*time.Second)), nowStr, nowStr, nowStr, nowStr, nowStr).
+		Scan(&item.EventID,&item.AgentID,&item.TaskID,&item.DeliveryID,&item.Attempts)
+	if errors.Is(err, sql.ErrNoRows) { return nil, nil }
+	if err != nil { return nil, err }
+	if err := s.db.QueryRowContext(ctx, `SELECT endpoint_url,key_id FROM agent_wake_configs WHERE agent_id=? AND enabled=1`, item.AgentID).Scan(&item.EndpointURL,&item.KeyID); err != nil {
+		return nil, err
+	}
+	return &item, nil
 }
+
 func (s *BusStore) finishWake(ctx context.Context, dispatcherID string,x *wakeDispatchItem,deliveryErr error,maxAttempts int) {
  s.mu.Lock();defer s.mu.Unlock();now:=formatUTC(s.currentTime())
  if deliveryErr==nil {_,err:=s.db.ExecContext(ctx,`UPDATE wake_outbox SET state='sent',lease_owner='',lease_expires='',last_error='',updated_at=? WHERE event_id=? AND state='leased' AND lease_owner=?`,now,x.EventID,dispatcherID);if err!=nil{log.Printf("wake ack update event=%s: %v",x.EventID,err)};return}
