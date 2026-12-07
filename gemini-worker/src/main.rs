@@ -50,7 +50,6 @@ struct WakeEnvelope {
 #[derive(Debug, Deserialize)]
 struct Task {
     id: String,
-    title: String,
     target_role: String,
     payload: String,
     artifact_key: Option<String>,
@@ -263,7 +262,7 @@ async fn execute_task(state: AppState, event: WakeEnvelope) -> Result<()> {
     let model=gemini_generate(&state,&task);
     tokio::pin!(model);
     let heartbeat_state=state.clone();let heartbeat_task=Task {
-        id:task.id.clone(),title:task.title.clone(),target_role:task.target_role.clone(),payload:String::new(),
+        id:task.id.clone(),target_role:task.target_role.clone(),payload:String::new(),
         artifact_key:task.artifact_key.clone(),routing_kind:task.routing_kind.clone(),
         recipient_agent_id:task.recipient_agent_id.clone(),delivery_id:task.delivery_id.clone(),claim_generation:task.claim_generation,
     };
