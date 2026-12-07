@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use axum::{body::Bytes, extract::State, http::{HeaderMap, StatusCode}, routing::{get, post}, Router};
+use axum::{body::Bytes, extract::{DefaultBodyLimit, State}, http::{HeaderMap, StatusCode}, routing::{get, post}, Router};
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use reqwest::{Client, Response};
@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use std::{collections::HashSet, env, net::SocketAddr, sync::{Arc, Mutex}, time::Duration};
 use tokio::{net::TcpListener, time};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -170,12 +170,18 @@ async fn parse_mcp_response(resp: Response) -> Result<(Value,Option<String>)> {
     let sid=resp.headers().get("mcp-session-id").and_then(|v|v.to_str().ok()).map(str::to_owned);
     let content_type=resp.headers().get("content-type").and_then(|v|v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
     let text=resp.text().await?;
-    let value=if content_type.contains("text/event-stream") {
+    let value: Value=if content_type.contains("text/event-stream") {
         let data=text.lines().filter_map(|line|line.strip_prefix("data:")).map(str::trim).filter(|v|!v.is_empty()).last().ok_or_else(||anyhow!("empty MCP event stream"))?;
         serde_json::from_str(data)?
     } else {serde_json::from_str(&text)?};
     if value.get("error").is_some(){return Err(anyhow!("MCP JSON-RPC error: {}",value["error"]));}
     Ok((value,sid))
+}
+async fn close_mcp_session(state: &AppState, session: &str) {
+    let _ = state.http.delete(&state.cfg.front_door_url)
+        .bearer_auth(&state.cfg.front_door_token)
+        .header("mcp-session-id", session)
+        .send().await;
 }
 async fn mcp_tool(state: &AppState, name: &str, args: Value) -> Result<Value> {
     let (init,sid)=mcp_rpc(state,1,"initialize",json!({
@@ -183,8 +189,13 @@ async fn mcp_tool(state: &AppState, name: &str, args: Value) -> Result<Value> {
     }),None).await?;
     let session=sid.ok_or_else(||anyhow!("Front Door did not return an MCP session ID"))?;
     let _=init;
-    mcp_notify(state,"notifications/initialized",&session).await?;
-    let (response,_)=mcp_rpc(state,2,"tools/call",json!({"name":name,"arguments":args}),Some(&session)).await?;
+    if let Err(err)=mcp_notify(state,"notifications/initialized",&session).await {
+        close_mcp_session(state,&session).await;
+        return Err(err);
+    }
+    let call=mcp_rpc(state,2,"tools/call",json!({"name":name,"arguments":args}),Some(&session)).await;
+    close_mcp_session(state,&session).await;
+    let (response,_)=call?;
     let result=&response["result"];
     if result["isError"].as_bool()==Some(true) {return Err(anyhow!("MCP tool {name} failed: {}",result["content"]));}
     if !result["structuredContent"].is_null(){return Ok(result["structuredContent"].clone());}
@@ -266,7 +277,7 @@ async fn main() -> Result<()> {
     let db=Connection::open(&cfg.wake_db).context("open wake receipt database")?;
     db.execute("CREATE TABLE IF NOT EXISTS wake_receipts(event_id TEXT PRIMARY KEY,received_at INTEGER NOT NULL)",[])?;
     let state=AppState{cfg:cfg.clone(),http:Client::builder().timeout(Duration::from_secs(180)).build()?,db:Arc::new(Mutex::new(db)),active:Arc::new(Mutex::new(HashSet::new()))};
-    let app=Router::new().route("/healthz",get(health)).route("/wake",post(receive_wake)).with_state(state);
+    let app=Router::new().route("/healthz",get(health)).route("/wake",post(receive_wake)).layer(DefaultBodyLimit::max(64*1024)).with_state(state);
     let addr:SocketAddr=cfg.listen.parse().context("LISTEN_ADDR must be a socket address")?;
     let listener=TcpListener::bind(addr).await?;
     info!(listen=%addr,agent=%cfg.agent_id,"Gemini Worker listening");
