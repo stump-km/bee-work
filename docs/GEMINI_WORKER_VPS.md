@@ -124,6 +124,8 @@ Install the Bus with `--wake-dispatch` and set `BEE_WAKE_SIGNING_KEYS` in its pr
 
 ## 6. Acceptance matrix
 
+Before enabling a production Agent, run the Worker-side signed-wake integration fixture with `cd gemini-worker && cargo test m34_signed_wake_runs_claim_gemini_and_completion_pipeline`. This test uses local mock Front Door and Gemini endpoints; `GEMINI_API_BASE_URL` exists to support this deterministic fixture and should remain at its Google default in production.
+
 Before enabling a production Agent, test:
 
 1. A direct Owner team command creates exactly one delivery, one child task, and one outbox row in a single transaction.
