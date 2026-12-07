@@ -91,3 +91,25 @@ func TestExpiredDispatcherCannotAcknowledgeReclaimedLease(t *testing.T) {
 	if err:=store.db.QueryRow(`SELECT state FROM wake_outbox WHERE event_id=?`,first.EventID).Scan(&state);err!=nil{t.Fatal(err)}
 	if state!="leased"{t.Fatalf("expired dispatcher changed outbox state to %q",state)}
 }
+
+
+func TestClaimNextTaskCanTargetExactParticipantDelivery(t *testing.T) {
+	store:=newTestStore(t,time.Minute)
+	owner:=testBusClient(t,store)
+	legacy,err:=callBusTool[PostTaskOutput](t,owner,"post_task",map[string]any{"title":"older role task","target_role":"gemini","payload":"must not be claimed by event wake"})
+	if err!=nil{t.Fatal(err)}
+	_,deliveries,err:=store.createTeamRequest(context.Background(),CreateTeamRequestInput{
+		OwnerID:"owner",ClientID:"client",SessionID:"session",Instruction:"exact delivery",DispatchMode:"direct",
+		Recipients:[]TeamParticipant{{AgentID:"gemini-agent",Role:"gemini"}},
+	})
+	if err!=nil{t.Fatal(err)}
+	worker:=testBusClient(t,store)
+	claimed,err:=callBusTool[ClaimTaskOutput](t,worker,"claim_next_task",map[string]any{"role":"gemini","agent_id":"gemini-agent","task_id":deliveries[0].ChildTaskID})
+	if err!=nil{t.Fatal(err)}
+	if !claimed.Found||claimed.Task==nil||claimed.Task.ID!=deliveries[0].ChildTaskID{t.Fatalf("exact delivery was not claimed: %+v",claimed)}
+	if claimed.Task.ID==legacy.ID{t.Fatal("event worker accidentally claimed an older role-queue task")}
+	wrongAgent:=testBusClient(t,store)
+	wrong,err:=callBusTool[ClaimTaskOutput](t,wrongAgent,"claim_next_task",map[string]any{"role":"gemini","agent_id":"other-agent","task_id":"not-a-real-task"})
+	if err!=nil{t.Fatal(err)}
+	if wrong.Found{t.Fatalf("wrong Agent claimed task: %+v",wrong.Task)}
+}
