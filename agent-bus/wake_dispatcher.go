@@ -14,6 +14,7 @@ import (
  "log"
  "math/big"
  "net"
+ "net/netip"
  "net/http"
  "net/url"
  "os"
@@ -96,10 +97,42 @@ func (s *BusStore) finishWake(ctx context.Context, dispatcherID string,x *wakeDi
  if err!=nil{log.Printf("wake retry update event=%s: %v",x.EventID,err)}
 }
 func wakeRetryDelay(attempt int)time.Duration {if attempt<1{attempt=1};seconds:=1<<min(attempt-1,8);if seconds>300{seconds=300};jitter,err:=rand.Int(rand.Reader,big.NewInt(1000));if err!=nil{return time.Duration(seconds)*time.Second};return time.Duration(seconds)*time.Second+time.Duration(jitter.Int64())*time.Millisecond}
+
+// isPublicWakeIP rejects both private networks and special-use ranges. Go's
+// IP.IsPrivate alone is insufficient: for example, shared CGNAT space
+// (100.64.0.0/10) is not classified as RFC1918 private.
+func isPublicWakeIP(ip net.IP) bool {
+ addr, ok := netip.AddrFromSlice(ip)
+ if !ok { return false }
+ addr = addr.Unmap()
+ if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() ||
+  addr.IsLinkLocalUnicast() || addr.IsMulticast() || addr.IsUnspecified() {
+  return false
+ }
+ blocked := []netip.Prefix{
+  netip.MustParsePrefix("100.64.0.0/10"), // shared address space / CGNAT
+  netip.MustParsePrefix("192.0.0.0/24"),  // IETF protocol assignments
+  netip.MustParsePrefix("192.0.2.0/24"),  // documentation
+  netip.MustParsePrefix("192.88.99.0/24"),// deprecated 6to4 relay
+  netip.MustParsePrefix("198.18.0.0/15"), // benchmarking
+  netip.MustParsePrefix("198.51.100.0/24"),// documentation
+  netip.MustParsePrefix("203.0.113.0/24"),// documentation
+  netip.MustParsePrefix("240.0.0.0/4"),   // reserved
+  netip.MustParsePrefix("64:ff9b::/96"),  // NAT64 well-known prefix
+  netip.MustParsePrefix("64:ff9b:1::/48"),// local-use NAT64
+  netip.MustParsePrefix("100::/64"),      // discard-only
+  netip.MustParsePrefix("2001::/23"),     // IETF protocol assignments
+  netip.MustParsePrefix("2001:db8::/32"), // documentation
+  netip.MustParsePrefix("2002::/16"),     // 6to4
+  netip.MustParsePrefix("3fff::/20"),     // documentation
+ }
+ for _, prefix := range blocked { if prefix.Contains(addr) { return false } }
+ return true
+}
 func deliverWake(ctx context.Context,x wakeDispatchItem,secret []byte)error {
  u,err:=url.Parse(x.EndpointURL);if err!=nil{return err};if u.Scheme!="https"||u.Hostname()==""||u.User!=nil{return errors.New("wake endpoint must be HTTPS without userinfo")}
  port:=u.Port();if port==""{port="443"};ips,err:=net.DefaultResolver.LookupIPAddr(ctx,u.Hostname());if err!=nil{return fmt.Errorf("resolve wake endpoint: %w",err)};if len(ips)==0{return errors.New("wake endpoint has no DNS records")}
- for _,item:=range ips{ip:=item.IP;if ip.IsPrivate()||ip.IsLoopback()||ip.IsLinkLocalUnicast()||ip.IsLinkLocalMulticast()||ip.IsMulticast()||ip.IsUnspecified(){return errors.New("wake endpoint resolves to a non-public address")}}
+ for _,item:=range ips{if !isPublicWakeIP(item.IP){return errors.New("wake endpoint resolves to a non-public or special-use address")}}
  pinned:=ips[0].IP.String();dialer:=&net.Dialer{Timeout:5*time.Second,KeepAlive:30*time.Second}
  transport:=&http.Transport{Proxy:nil,TLSHandshakeTimeout:5*time.Second,ResponseHeaderTimeout:5*time.Second,DialContext:func(ctx context.Context,network,address string)(net.Conn,error){host,p,err:=net.SplitHostPort(address);if err!=nil{return nil,err};if !strings.EqualFold(host,u.Hostname())||p!=port{return nil,errors.New("wake dial target changed")};return dialer.DialContext(ctx,network,net.JoinHostPort(pinned,port))}}
  defer transport.CloseIdleConnections();client:=&http.Client{Transport:transport,Timeout:10*time.Second,CheckRedirect:func(*http.Request,[]*http.Request)error{return http.ErrUseLastResponse}}
