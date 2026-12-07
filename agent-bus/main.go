@@ -600,6 +600,7 @@ type PostTaskOutput struct {
 type ClaimTaskInput struct {
 	Role    string `json:"role" jsonschema:"当前 Agent 承担的角色"`
 	AgentID string `json:"agent_id" jsonschema:"当前 Agent 唯一实例 ID"`
+	TaskID  string `json:"task_id,omitempty" jsonschema:"可选：仅认领指定的定向任务"`
 }
 
 type ClaimTaskOutput struct {
@@ -969,10 +970,10 @@ func buildServer(store *BusStore) *mcp.Server {
 			WHERE status = 'pending' AND (
 				(routing_kind = 'role_queue' AND target_role = ?) OR
 				(routing_kind = 'participant' AND recipient_agent_id = ? AND target_role = ?)
-			)
+			) AND (? = '' OR (id = ? AND routing_kind = 'participant' AND recipient_agent_id = ?))
 			ORDER BY seq ASC
 			LIMIT 1
-		`, role, agentID, role).Scan(
+		`, role, agentID, role, strings.TrimSpace(in.TaskID), strings.TrimSpace(in.TaskID), agentID).Scan(
 			&t.ID, &t.SessionID, &t.OwnerID, &t.ClientID, &t.Title, &t.TargetRole, &t.Payload,
 			&t.CreatedBy, &t.ClaimedBy, &t.Status, &t.Summary,
 			&t.ArtifactKey, &t.RoutingKind, &t.RecipientAgentID, &t.ParentRequestID, &t.DeliveryID,
