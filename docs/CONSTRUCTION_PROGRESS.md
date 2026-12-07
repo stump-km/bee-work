@@ -92,3 +92,15 @@ This file tracks implementation against the bee-work construction handbook. A ph
 **Status: not started.**
 
 P5 covers bounded coordinator delegation, synthesis, cancellation, retries, and audit views. P6 covers Worker/Chat recovery, observability, backup/restore, token rotation, and operational runbooks.
+
+
+## M3 — Event-driven Gemini Worker (VPS)
+
+**Status: implementation branch in progress; production E2E acceptance not yet claimed.**
+
+- M3.1: schema migration 6 adds per-Agent wake configuration metadata and a durable outbox. Team fan-out inserts a wake intent in the same SQLite transaction as its delivery, child task, and task event. Agents without explicit wake configuration remain on their existing execution path.
+- M3.2: optional Bus dispatcher leases outbox rows, signs minimal envelopes, uses HTTPS with redirect rejection and public-IP/DNS pinning, retries with bounded exponential backoff and jitter, dead-letters after the retry budget, and re-wakes tasks that remain claimable after an acknowledgement. Dispatcher is enabled with `--wake-dispatch`.
+- M3.3: new Rust Gemini Worker verifies HMAC/timestamp/expiry, deduplicates recent event IDs, claims the exact task through Front Door, validates recipient and delivery identity, heartbeats during generation, invokes Gemini, and commits success/failure through `complete_task`.
+- M3.4: local protocol tests and production acceptance instructions are being added. No live VPS, real Gemini credential, public endpoint, or owner-session E2E execution has been performed in this development environment. Do not treat the implementation branch as deployed or M3.4 as accepted until the documented acceptance matrix passes.
+
+The signing secret is not stored in SQLite or Git. SQLite stores only endpoint URL and key ID; the dispatcher secret map is supplied at runtime. The Worker uses a dedicated Front Door identity and never receives the internal Bus bearer token.
