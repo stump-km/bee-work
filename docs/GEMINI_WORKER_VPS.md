@@ -146,10 +146,11 @@ Before enabling a production Agent, test:
 4. A valid wake reaches the Worker and returns HTTP 202; the Worker claims only the named task and verifies Agent and delivery IDs.
 5. The Worker heartbeats during a long model call and completes with the exact claim generation.
 6. Duplicate, malformed, expired, wrong-key, wrong-Agent, and tampered-body wake requests are rejected or idempotently acknowledged as appropriate.
-7. Dispatcher timeout, non-2xx response, process restart, expired dispatcher lease, and dead-letter budget behave as specified.
-8. Kill the Worker during model execution; after the Bus lease expires, dispatcher reconciliation reissues a wake and the next claim generation fences the old attempt.
-9. A stale completion from the previous generation is rejected; a different Owner/Client cannot read the task or artifact.
-10. Verify no prompt, artifact body, Front Door token, Gemini key, or wake secret appears in wake envelopes or logs.
+7. When the Worker is at its concurrency limit, it returns HTTP 429; the Dispatcher defers the outbox row for 30 seconds without consuming a retry attempt, then retries after capacity is available.
+8. Dispatcher timeout, non-2xx response, process restart, expired dispatcher lease, and dead-letter budget behave as specified.
+9. Kill the Worker during model execution; after the Bus lease expires, dispatcher reconciliation reissues a wake and the next claim generation fences the old attempt.
+10. A stale completion from the previous generation is rejected; a different Owner/Client cannot read the task or artifact.
+11. Verify no prompt, artifact body, task title, Front Door token, Gemini key, or wake secret appears in wake envelopes or logs.
 
 M3.4 is accepted only after this matrix passes on the actual VPS with the real Front Door registry and an Owner MCP session. A local unit test or a successful build is not a substitute.
 
