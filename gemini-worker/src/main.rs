@@ -343,6 +343,154 @@ mod tests {
         assert!(verify_signature(&cfg, &headers, br#"{"event_id":"tampered"}"#).is_err());
     }
 
+
+    #[derive(Clone)]
+    struct FakeFrontDoor {
+        calls: Arc<Mutex<Vec<Value>>>,
+        completed: Arc<tokio::sync::Notify>,
+    }
+
+    async fn fake_front_door(
+        State(fake): State<FakeFrontDoor>,
+        body: Bytes,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        if body.is_empty() {
+            return StatusCode::OK.into_response();
+        }
+        let request: Value = match serde_json::from_slice(&body) {
+            Ok(value) => value,
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        };
+        match request["method"].as_str().unwrap_or("") {
+            "initialize" => {
+                let mut response = Json(json!({
+                    "jsonrpc":"2.0",
+                    "id":request["id"],
+                    "result":{"protocolVersion":"2025-03-26","capabilities":{}}
+                })).into_response();
+                response.headers_mut().insert("mcp-session-id", HeaderValue::from_static("mock-session"));
+                response
+            }
+            "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+            "tools/call" => {
+                let name = request["params"]["name"].as_str().unwrap_or("").to_owned();
+                let args = request["params"]["arguments"].clone();
+                fake.calls.lock().unwrap().push(json!({"name":name,"arguments":args}));
+                let structured = match name.as_str() {
+                    "claim_next_task" => json!({
+                        "found":true,
+                        "task":{
+                            "id":"task-gemini-e2e",
+                            "title":"M3.4 local acceptance",
+                            "target_role":"gemini",
+                            "payload":"Return the fixed test phrase.",
+                            "artifact_key":"gemini/task-gemini-e2e",
+                            "routing_kind":"participant",
+                            "recipient_agent_id":"gemini-test",
+                            "delivery_id":"delivery-gemini-e2e",
+                            "claim_generation":7
+                        }
+                    }),
+                    "heartbeat_task" => json!({"task_id":"task-gemini-e2e","lease_expires":"2099-01-01T00:00:00Z"}),
+                    "complete_task" => {
+                        fake.completed.notify_one();
+                        json!({"id":"task-gemini-e2e","status":"completed"})
+                    }
+                    _ => json!({}),
+                };
+                Json(json!({
+                    "jsonrpc":"2.0",
+                    "id":request["id"],
+                    "result":{"structuredContent":structured}
+                })).into_response()
+            }
+            _ => StatusCode::OK.into_response(),
+        }
+    }
+
+    async fn fake_gemini() -> Json<Value> {
+        Json(json!({
+            "candidates":[{"content":{"parts":[{"text":"Gemini E2E response"}]}}]
+        }))
+    }
+
+    async fn spawn_mock_server(app: Router) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn m34_signed_wake_runs_claim_gemini_and_completion_pipeline() {
+        use axum::routing::any;
+        let fake = FakeFrontDoor {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            completed: Arc::new(tokio::sync::Notify::new()),
+        };
+        let frontdoor = spawn_mock_server(
+            Router::new().fallback(any(fake_front_door)).with_state(fake.clone())
+        ).await;
+        let gemini = spawn_mock_server(
+            Router::new().fallback(any(fake_gemini))
+        ).await;
+
+        let mut cfg = test_config();
+        cfg.front_door_url = format!("{frontdoor}/mcp");
+        cfg.gemini_api_base_url = gemini;
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE wake_receipts(event_id TEXT PRIMARY KEY,received_at INTEGER NOT NULL)",
+            [],
+        ).unwrap();
+        let state = AppState {
+            cfg: Arc::new(cfg.clone()),
+            http: Client::builder().timeout(Duration::from_secs(5)).build().unwrap(),
+            gemini_http: Client::builder().timeout(Duration::from_secs(5)).build().unwrap(),
+            db: Arc::new(Mutex::new(conn)),
+            active: Arc::new(Mutex::new(HashSet::new())),
+        };
+
+        let now = Utc::now();
+        let body = serde_json::to_vec(&json!({
+            "schema_version":1,
+            "event_id":"wake-m34-e2e",
+            "agent_id":cfg.agent_id,
+            "task_id":"task-gemini-e2e",
+            "delivery_id":"delivery-gemini-e2e",
+            "issued_at":now.to_rfc3339(),
+            "expires_at":(now + chrono::Duration::minutes(2)).to_rfc3339()
+        })).unwrap();
+        let timestamp = now.timestamp().to_string();
+        let mut mac = HmacSha256::new_from_slice(&cfg.wake_secret).unwrap();
+        mac.update(timestamp.as_bytes());
+        mac.update(b"\\n");
+        mac.update(&body);
+        let signature = hex::encode(mac.finalize().into_bytes());
+        let mut headers = HeaderMap::new();
+        headers.insert("x-bee-wake-key-id", HeaderValue::from_str(&cfg.key_id).unwrap());
+        headers.insert("x-bee-wake-timestamp", HeaderValue::from_str(&timestamp).unwrap());
+        headers.insert("x-bee-wake-signature", HeaderValue::from_str(&signature).unwrap());
+
+        let completed = fake.completed.notified();
+        let (status, message) = receive_wake(State(state), headers, Bytes::from(body)).await.unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED, "wake response: {message}");
+        tokio::time::timeout(Duration::from_secs(5), completed).await
+            .expect("Worker did not claim, invoke Gemini, and complete");
+
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "expected exactly claim and completion calls: {calls:?}");
+        assert_eq!(calls[0]["name"], "claim_next_task");
+        assert_eq!(calls[0]["arguments"]["task_id"], "task-gemini-e2e");
+        assert_eq!(calls[1]["name"], "complete_task");
+        assert_eq!(calls[1]["arguments"]["task_id"], "task-gemini-e2e");
+        assert_eq!(calls[1]["arguments"]["claim_generation"], 7);
+        assert_eq!(calls[1]["arguments"]["full_content"], "Gemini E2E response");
+    }
+
     #[test]
     fn duplicate_receipts_do_not_block_replayed_wake_execution() {
         let conn = Connection::open_in_memory().unwrap();
