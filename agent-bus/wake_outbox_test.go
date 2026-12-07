@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 )
@@ -112,4 +113,38 @@ func TestClaimNextTaskCanTargetExactParticipantDelivery(t *testing.T) {
 	wrong,err:=callBusTool[ClaimTaskOutput](t,wrongAgent,"claim_next_task",map[string]any{"role":"gemini","agent_id":"other-agent","task_id":"not-a-real-task"})
 	if err!=nil{t.Fatal(err)}
 	if wrong.Found{t.Fatalf("wrong Agent claimed task: %+v",wrong.Task)}
+}
+
+
+func TestWakeEndpointAddressValidationRejectsSpecialUseRanges(t *testing.T) {
+ cases := []struct {
+  ip string
+  want bool
+ }{
+  {"8.8.8.8", true},
+  {"1.1.1.1", true},
+  {"10.0.0.1", false},
+  {"100.64.0.1", false},
+  {"127.0.0.1", false},
+  {"169.254.1.1", false},
+  {"192.0.2.10", false},
+  {"192.88.99.1", false},
+  {"198.18.0.1", false},
+  {"198.51.100.1", false},
+  {"203.0.113.1", false},
+  {"240.0.0.1", false},
+  {"2606:4700:4700::1111", true},
+  {"fd00::1", false},
+  {"fe80::1", false},
+  {"2001:db8::1", false},
+  {"2002::1", false},
+  {"64:ff9b::808:808", false},
+ }
+ for _, tc := range cases {
+  t.Run(tc.ip, func(t *testing.T) {
+   if got := isPublicWakeIP(net.ParseIP(tc.ip)); got != tc.want {
+    t.Fatalf("isPublicWakeIP(%s)=%v, want %v", tc.ip, got, tc.want)
+   }
+  })
+ }
 }
