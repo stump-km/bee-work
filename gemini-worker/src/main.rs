@@ -129,12 +129,12 @@ async fn receive_wake(State(state): State<AppState>, headers: HeaderMap, body: B
     if body.len() > 64 * 1024 { return Err((StatusCode::PAYLOAD_TOO_LARGE,"wake body too large".into())); }
     verify_signature(&state.cfg,&headers,&body).map_err(|e|(StatusCode::UNAUTHORIZED,e.to_string()))?;
     let event: WakeEnvelope = serde_json::from_slice(&body).map_err(|e|(StatusCode::BAD_REQUEST,e.to_string()))?;
-    if event.schema_version != 1 || event.agent_id != state.cfg.agent_id || event.event_id.is_empty() || event.task_id.is_empty() {
+    if event.schema_version != 1 || event.agent_id != state.cfg.agent_id || event.event_id.is_empty() || event.task_id.is_empty() || event.delivery_id.is_empty() {
         return Err((StatusCode::BAD_REQUEST,"invalid wake envelope".into()));
     }
     let expiry: DateTime<Utc> = DateTime::parse_from_rfc3339(&event.expires_at).map_err(|e|(StatusCode::BAD_REQUEST,e.to_string()))?.with_timezone(&Utc);
     let issued: DateTime<Utc> = DateTime::parse_from_rfc3339(&event.issued_at).map_err(|e|(StatusCode::BAD_REQUEST,e.to_string()))?.with_timezone(&Utc);
-    if expiry <= Utc::now() || issued > Utc::now() + chrono::Duration::minutes(5) || expiry - issued > chrono::Duration::minutes(5) {
+    if expiry <= Utc::now() || expiry <= issued || issued > Utc::now() + chrono::Duration::minutes(5) || expiry - issued > chrono::Duration::minutes(5) {
         return Err((StatusCode::GONE,"wake envelope expired or has invalid lifetime".into()));
     }
     let fresh = receipt_once(&state.db,&event.event_id).map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
