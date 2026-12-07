@@ -101,3 +101,15 @@ jobs:
       - name: Stop local stack
         if: always()
         run: make dev-down
+
+
+  rust-gemini-worker:
+    name: Rust Gemini Worker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Test Gemini Worker
+        working-directory: gemini-worker
+        run: cargo test
