@@ -1528,7 +1528,8 @@ func main() {
 	defer func() { _ = store.Close() }()
 	if *wakeDispatch {
 		if strings.TrimSpace(*wakeDispatcherID) == "" { log.Fatal("wake dispatcher identity must not be empty") }
-		go store.runWakeDispatcher(context.Background(), *wakeDispatcherID)
+		host, _ := os.Hostname()
+		go store.runWakeDispatcher(context.Background(), fmt.Sprintf("%s-%s-%d", *wakeDispatcherID, host, os.Getpid()))
 	}
 
 	if *httpAddr != "" {
