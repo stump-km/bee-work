@@ -306,6 +306,7 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use axum::http::{HeaderMap, HeaderValue};
+    use axum::Json;
 
     fn test_config() -> Config {
         Config {
@@ -467,7 +468,7 @@ mod tests {
         let timestamp = now.timestamp().to_string();
         let mut mac = HmacSha256::new_from_slice(&cfg.wake_secret).unwrap();
         mac.update(timestamp.as_bytes());
-        mac.update(b"\\n");
+        mac.update(b"\n");
         mac.update(&body);
         let signature = hex::encode(mac.finalize().into_bytes());
         let mut headers = HeaderMap::new();
