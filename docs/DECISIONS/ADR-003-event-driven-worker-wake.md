@@ -65,7 +65,7 @@ pending -> leased -> sent
 pending/leased/sent -> dead_letter (retry budget exhausted)
 ~~~
 
-Receipt persistence is idempotent by event_id, but the receipt does not permanently suppress execution: a replay may re-attempt the exact Bus claim after restart. The dispatcher uses bounded exponential backoff with jitter, a maximum attempt count, and a visible dead-letter state. A Bus-side reconciliation pass reissues a wake when a task remains claimable after the acknowledgement window, even if an earlier HTTP request was accepted. A reconciliation process reissues a wake when a task remains pending beyond its wake deadline, even if an earlier HTTP request was accepted. Reconciliation is based on Bus task state, not on trusting the adapter HTTP 2xx response.
+Receipt persistence is idempotent by event_id, but the receipt does not permanently suppress execution: a replay may re-attempt the exact Bus claim after restart. The dispatcher uses bounded exponential backoff with jitter, a maximum attempt count, and a visible dead-letter state. A Worker capacity response (HTTP 429) defers the row for 30 seconds without consuming a delivery attempt. A Bus-side reconciliation pass reissues a wake when a task remains claimable after the acknowledgement window, even if an earlier HTTP request was accepted. A reconciliation process reissues a wake when a task remains pending beyond its wake deadline, even if an earlier HTTP request was accepted. Reconciliation is based on Bus task state, not on trusting the adapter HTTP 2xx response.
 
 ### 5. Gemini Worker Adapter lifecycle
 
