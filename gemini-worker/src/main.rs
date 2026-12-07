@@ -173,7 +173,7 @@ async fn receive_wake(State(state): State<AppState>, headers: HeaderMap, body: B
         // A 202 is safe here: the Bus reconciliation loop will re-wake this
         // still-pending task after the acknowledgement window without burning
         // the delivery retry budget.
-        TaskActivation::AtCapacity => return Ok((StatusCode::ACCEPTED,"worker at capacity; task remains pending")),
+        TaskActivation::AtCapacity => return Err((StatusCode::TOO_MANY_REQUESTS,"worker at capacity; retry later".into())),
     }
     let task_id=event.task_id.clone();
     let cloned=state.clone();
