@@ -222,6 +222,11 @@ func (s *BusStore) createTeamRequest(ctx context.Context, in CreateTeamRequestIn
 		`, taskID, in.CreatedBy, in.OwnerID, in.ClientID, in.SessionID, nowStr, details); err != nil {
 			return TeamRequestRecord{}, nil, err
 		}
+		// Persist the wake intent in the same transaction as the delivery and child task.
+		// Only explicitly configured event-wake Agents receive an outbox record.
+		if err := enqueueWakeIntentTx(ctx, tx, recipient.AgentID, taskID, deliveryID, nowStr); err != nil {
+			return TeamRequestRecord{}, nil, err
+		}
 		deliveries = append(deliveries, TeamDeliveryRecord{
 			ID: deliveryID, ParentRequestID: parentID, ParticipantID: recipient.AgentID,
 			RoleSnapshot: recipient.Role, ChildTaskID: taskID, State: "queued",
