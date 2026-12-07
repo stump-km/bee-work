@@ -76,3 +76,18 @@ func TestTeamDeliveryWithoutWakeConfigurationDoesNotCreateOutbox(t *testing.T) {
 	if err:=store.db.QueryRow(`SELECT COUNT(*) FROM wake_outbox WHERE task_id=?`,deliveries[0].ChildTaskID).Scan(&count);err!=nil{t.Fatal(err)}
 	if count!=0{t.Fatalf("non-event Agent unexpectedly got %d wake records",count)}
 }
+
+func TestExpiredDispatcherCannotAcknowledgeReclaimedLease(t *testing.T) {
+	store:=newTestStore(t,time.Minute)
+	now:=formatUTC(time.Now().UTC())
+	if _,err:=store.db.Exec(`INSERT INTO agent_wake_configs(agent_id,endpoint_url,key_id,enabled,created_at,updated_at) VALUES('agent','https://worker.example/wake','key',1,?,?)`,now,now);err!=nil{t.Fatal(err)}
+	_,_,err:=store.createTeamRequest(context.Background(),CreateTeamRequestInput{OwnerID:"o",ClientID:"c",SessionID:"s",Instruction:"fence dispatcher",DispatchMode:"direct",Recipients:[]TeamParticipant{{AgentID:"agent",Role:"gemini"}}})
+	if err!=nil{t.Fatal(err)}
+	first,err:=store.leaseNextWake(context.Background(),"dispatcher")
+	if err!=nil||first==nil{t.Fatalf("lease: %+v %v",first,err)}
+	if _,err:=store.db.Exec(`UPDATE wake_outbox SET lease_expires=? WHERE event_id=?`,formatUTC(time.Now().UTC().Add(-time.Second)),first.EventID);err!=nil{t.Fatal(err)}
+	store.finishWake(context.Background(),"dispatcher",first,nil,8)
+	var state string
+	if err:=store.db.QueryRow(`SELECT state FROM wake_outbox WHERE event_id=?`,first.EventID).Scan(&state);err!=nil{t.Fatal(err)}
+	if state!="leased"{t.Fatalf("expired dispatcher changed outbox state to %q",state)}
+}
