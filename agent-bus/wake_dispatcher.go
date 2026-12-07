@@ -21,6 +21,7 @@ import (
  "strings"
  "time"
 )
+var errWakeDeferred = errors.New("wake receiver deferred delivery")
 type wakeEnvelope struct {
  SchemaVersion int `json:"schema_version"`
  EventID string `json:"event_id"`
@@ -91,6 +92,11 @@ func (s *BusStore) leaseNextWake(ctx context.Context, dispatcherID string) (*wak
 
 func (s *BusStore) finishWake(ctx context.Context, dispatcherID string,x *wakeDispatchItem,deliveryErr error,maxAttempts int) {
  s.mu.Lock();defer s.mu.Unlock();now:=formatUTC(s.currentTime())
+ if errors.Is(deliveryErr,errWakeDeferred) {
+  _,err:=s.db.ExecContext(ctx,`UPDATE wake_outbox SET state='pending',attempts=CASE WHEN attempts>0 THEN attempts-1 ELSE 0 END,next_attempt_at=?,lease_owner='',lease_expires='',last_error='receiver deferred: concurrency capacity',updated_at=? WHERE event_id=? AND state='leased' AND lease_owner=? AND lease_expires>?`,formatUTC(s.currentTime().Add(30*time.Second)),now,x.EventID,dispatcherID,now)
+  if err!=nil{log.Printf("wake defer update event=%s: %v",x.EventID,err)}
+  return
+ }
  if deliveryErr==nil {_,err:=s.db.ExecContext(ctx,`UPDATE wake_outbox SET state='sent',lease_owner='',lease_expires='',last_error='',updated_at=? WHERE event_id=? AND state='leased' AND lease_owner=? AND lease_expires>?`,now,x.EventID,dispatcherID,now);if err!=nil{log.Printf("wake ack update event=%s: %v",x.EventID,err)};return}
  state:="pending";if x.Attempts>=maxAttempts{state="dead_letter"}
  _,err:=s.db.ExecContext(ctx,`UPDATE wake_outbox SET state=?,next_attempt_at=?,lease_owner='',lease_expires='',last_error=?,updated_at=? WHERE event_id=? AND state='leased' AND lease_owner=? AND lease_expires>?`,state,formatUTC(s.currentTime().Add(wakeRetryDelay(x.Attempts))),truncateRunes(deliveryErr.Error(),500),now,x.EventID,dispatcherID,now)
@@ -140,5 +146,5 @@ func deliverWake(ctx context.Context,x wakeDispatchItem,secret []byte)error {
  now:=time.Now().UTC();env:=wakeEnvelope{1,x.EventID,x.AgentID,x.TaskID,x.DeliveryID,now.Format(time.RFC3339),now.Add(2*time.Minute).Format(time.RFC3339)}
  body,err:=json.Marshal(env);if err!=nil{return err};timestamp:=fmt.Sprintf("%d",now.Unix());mac:=hmac.New(sha256.New,secret);_,_=mac.Write([]byte(timestamp+"\n"));_,_=mac.Write(body)
  req,err:=http.NewRequestWithContext(ctx,http.MethodPost,u.String(),bytes.NewReader(body));if err!=nil{return err};req.Header.Set("Content-Type","application/json");req.Header.Set("X-Bee-Wake-Key-ID",x.KeyID);req.Header.Set("X-Bee-Wake-Timestamp",timestamp);req.Header.Set("X-Bee-Wake-Signature",hex.EncodeToString(mac.Sum(nil)))
- resp,err:=client.Do(req);if err!=nil{return fmt.Errorf("deliver wake: %w",err)};defer resp.Body.Close();_,_=io.Copy(io.Discard,io.LimitReader(resp.Body,4096));if resp.StatusCode<200||resp.StatusCode>=300{return fmt.Errorf("wake receiver returned HTTP %d",resp.StatusCode)};return nil
+ resp,err:=client.Do(req);if err!=nil{return fmt.Errorf("deliver wake: %w",err)};defer resp.Body.Close();_,_=io.Copy(io.Discard,io.LimitReader(resp.Body,4096));if resp.StatusCode==http.StatusTooManyRequests{return errWakeDeferred};if resp.StatusCode<200||resp.StatusCode>=300{return fmt.Errorf("wake receiver returned HTTP %d",resp.StatusCode)};return nil
 }
