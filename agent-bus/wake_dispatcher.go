@@ -1,0 +1,77 @@
+package main
+import (
+ "bytes"
+ "context"
+ "crypto/hmac"
+ "crypto/rand"
+ "crypto/sha256"
+ "database/sql"
+ "encoding/hex"
+ "encoding/json"
+ "errors"
+ "fmt"
+ "io"
+ "log"
+ "math/big"
+ "net"
+ "net/http"
+ "net/url"
+ "os"
+ "strings"
+ "time"
+)
+type wakeEnvelope struct {
+ SchemaVersion int `json:"schema_version"`
+ EventID string `json:"event_id"`
+ AgentID string `json:"agent_id"`
+ TaskID string `json:"task_id"`
+ DeliveryID string `json:"delivery_id"`
+ IssuedAt string `json:"issued_at"`
+ ExpiresAt string `json:"expires_at"`
+}
+type wakeDispatchItem struct { EventID,AgentID,TaskID,DeliveryID,EndpointURL,KeyID string; Attempts int }
+func (s *BusStore) runWakeDispatcher(ctx context.Context, dispatcherID string) {
+ keys:=map[string]string{}
+ if raw:=strings.TrimSpace(os.Getenv("BEE_WAKE_SIGNING_KEYS"));raw!="" { if err:=json.Unmarshal([]byte(raw),&keys);err!=nil {log.Printf("wake dispatcher disabled: invalid BEE_WAKE_SIGNING_KEYS: %v",err);return} }
+ if len(keys)==0 {log.Printf("wake dispatcher disabled: no BEE_WAKE_SIGNING_KEYS configured");return}
+ ticker:=time.NewTicker(time.Second);defer ticker.Stop()
+ log.Printf("wake dispatcher started identity=%s",dispatcherID)
+ for { select { case <-ctx.Done():return; case <-ticker.C:
+  for i:=0;i<16;i++ { item,err:=s.leaseNextWake(ctx,dispatcherID);if err!=nil{log.Printf("wake lease error: %v",err);break};if item==nil{break}
+   secret,ok:=keys[item.KeyID];if !ok||len(secret)<32{err=fmt.Errorf("missing or short signing key for key_id %q",item.KeyID)}else{err=deliverWake(ctx,*item,[]byte(secret))}
+   s.finishWake(ctx,dispatcherID,item,err,8)
+  }
+ } }
+}
+func (s *BusStore) leaseNextWake(ctx context.Context, dispatcherID string)(*wakeDispatchItem,error) {
+ s.mu.Lock();defer s.mu.Unlock();now:=s.currentTime();nowStr:=formatUTC(now);cutoff:=formatUTC(now.Add(-30*time.Second))
+ // A 2xx means accepted, not claimed. Reconcile still-pending tasks after 30s.
+ if _,err:=s.db.ExecContext(ctx,`UPDATE wake_outbox SET state='pending',next_attempt_at=?,last_error='reconciled: task remains pending after wake acknowledgement',updated_at=? WHERE state='sent' AND updated_at<? AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=wake_outbox.task_id AND t.status='pending')`,nowStr,nowStr,cutoff);err!=nil{return nil,err}
+ tx,err:=s.db.BeginTx(ctx,nil);if err!=nil{return nil,err};defer func(){_=tx.Rollback()}()
+ var x wakeDispatchItem
+ err=tx.QueryRowContext(ctx,`SELECT w.event_id,w.agent_id,w.task_id,w.delivery_id,c.endpoint_url,c.key_id,w.attempts FROM wake_outbox w JOIN agent_wake_configs c ON c.agent_id=w.agent_id WHERE c.enabled=1 AND ((w.state='pending' AND w.next_attempt_at<=?) OR (w.state='leased' AND w.lease_expires<=?)) ORDER BY w.next_attempt_at,w.created_at LIMIT 1`,nowStr,nowStr).Scan(&x.EventID,&x.AgentID,&x.TaskID,&x.DeliveryID,&x.EndpointURL,&x.KeyID,&x.Attempts)
+ if errors.Is(err,sql.ErrNoRows){return nil,nil};if err!=nil{return nil,err}
+ res,err:=tx.ExecContext(ctx,`UPDATE wake_outbox SET state='leased',lease_owner=?,lease_expires=?,attempts=attempts+1,updated_at=? WHERE event_id=? AND ((state='pending' AND next_attempt_at<=?) OR (state='leased' AND lease_expires<=?))`,dispatcherID,formatUTC(now.Add(30*time.Second)),nowStr,x.EventID,nowStr,nowStr)
+ if err!=nil{return nil,err};n,err:=res.RowsAffected();if err!=nil{return nil,err};if n!=1{return nil,nil};x.Attempts++
+ if err:=tx.Commit();err!=nil{return nil,err};return &x,nil
+}
+func (s *BusStore) finishWake(ctx context.Context, dispatcherID string,x *wakeDispatchItem,deliveryErr error,maxAttempts int) {
+ s.mu.Lock();defer s.mu.Unlock();now:=formatUTC(s.currentTime())
+ if deliveryErr==nil {_,err:=s.db.ExecContext(ctx,`UPDATE wake_outbox SET state='sent',lease_owner='',lease_expires='',last_error='',updated_at=? WHERE event_id=? AND state='leased' AND lease_owner=?`,now,x.EventID,dispatcherID);if err!=nil{log.Printf("wake ack update event=%s: %v",x.EventID,err)};return}
+ state:="pending";if x.Attempts>=maxAttempts{state="dead_letter"}
+ _,err:=s.db.ExecContext(ctx,`UPDATE wake_outbox SET state=?,next_attempt_at=?,lease_owner='',lease_expires='',last_error=?,updated_at=? WHERE event_id=? AND state='leased' AND lease_owner=?`,state,formatUTC(s.currentTime().Add(wakeRetryDelay(x.Attempts))),truncateRunes(deliveryErr.Error(),500),now,x.EventID,dispatcherID)
+ if err!=nil{log.Printf("wake retry update event=%s: %v",x.EventID,err)}
+}
+func wakeRetryDelay(attempt int)time.Duration {if attempt<1{attempt=1};seconds:=1<<min(attempt-1,8);if seconds>300{seconds=300};jitter,err:=rand.Int(rand.Reader,big.NewInt(1000));if err!=nil{return time.Duration(seconds)*time.Second};return time.Duration(seconds)*time.Second+time.Duration(jitter.Int64())*time.Millisecond}
+func deliverWake(ctx context.Context,x wakeDispatchItem,secret []byte)error {
+ u,err:=url.Parse(x.EndpointURL);if err!=nil{return err};if u.Scheme!="https"||u.Hostname()==""||u.User!=nil{return errors.New("wake endpoint must be HTTPS without userinfo")}
+ port:=u.Port();if port==""{port="443"};ips,err:=net.DefaultResolver.LookupIPAddr(ctx,u.Hostname());if err!=nil{return fmt.Errorf("resolve wake endpoint: %w",err)};if len(ips)==0{return errors.New("wake endpoint has no DNS records")}
+ for _,item:=range ips{ip:=item.IP;if ip.IsPrivate()||ip.IsLoopback()||ip.IsLinkLocalUnicast()||ip.IsLinkLocalMulticast()||ip.IsMulticast()||ip.IsUnspecified(){return errors.New("wake endpoint resolves to a non-public address")}}
+ pinned:=ips[0].IP.String();dialer:=&net.Dialer{Timeout:5*time.Second,KeepAlive:30*time.Second}
+ transport:=&http.Transport{Proxy:nil,TLSHandshakeTimeout:5*time.Second,ResponseHeaderTimeout:5*time.Second,DialContext:func(ctx context.Context,network,address string)(net.Conn,error){host,p,err:=net.SplitHostPort(address);if err!=nil{return nil,err};if !strings.EqualFold(host,u.Hostname())||p!=port{return nil,errors.New("wake dial target changed")};return dialer.DialContext(ctx,network,net.JoinHostPort(pinned,port))}}
+ defer transport.CloseIdleConnections();client:=&http.Client{Transport:transport,Timeout:10*time.Second,CheckRedirect:func(*http.Request,[]*http.Request)error{return http.ErrUseLastResponse}}
+ now:=time.Now().UTC();env:=wakeEnvelope{1,x.EventID,x.AgentID,x.TaskID,x.DeliveryID,now.Format(time.RFC3339),now.Add(2*time.Minute).Format(time.RFC3339)}
+ body,err:=json.Marshal(env);if err!=nil{return err};timestamp:=fmt.Sprintf("%d",now.Unix());mac:=hmac.New(sha256.New,secret);_,_=mac.Write([]byte(timestamp+"\n"));_,_=mac.Write(body)
+ req,err:=http.NewRequestWithContext(ctx,http.MethodPost,u.String(),bytes.NewReader(body));if err!=nil{return err};req.Header.Set("Content-Type","application/json");req.Header.Set("X-Bee-Wake-Key-ID",x.KeyID);req.Header.Set("X-Bee-Wake-Timestamp",timestamp);req.Header.Set("X-Bee-Wake-Signature",hex.EncodeToString(mac.Sum(nil)))
+ resp,err:=client.Do(req);if err!=nil{return fmt.Errorf("deliver wake: %w",err)};defer resp.Body.Close();_,_=io.Copy(io.Discard,io.LimitReader(resp.Body,4096));if resp.StatusCode<200||resp.StatusCode>=300{return fmt.Errorf("wake receiver returned HTTP %d",resp.StatusCode)};return nil
+}
