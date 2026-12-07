@@ -85,7 +85,11 @@ struct GeminiPart {
 }
 
 fn required(name: &str) -> Result<String> {
-    env::var(name).with_context(|| format!("required environment variable {name} is missing"))
+    let value = env::var(name).with_context(|| format!("required environment variable {name} is missing"))?;
+    if value.trim().is_empty() {
+        return Err(anyhow!("required environment variable {name} is empty"));
+    }
+    Ok(value.trim().to_owned())
 }
 fn load_config() -> Result<Config> {
     let secret = required("WAKE_SHARED_SECRET")?;
