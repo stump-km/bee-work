@@ -91,7 +91,7 @@ fn load_config() -> Result<Config> {
     let secret = required("WAKE_SHARED_SECRET")?;
     if secret.as_bytes().len() < 32 { return Err(anyhow!("WAKE_SHARED_SECRET must contain at least 32 bytes")); }
     Ok(Config {
-        listen: env::var("LISTEN_ADDR").unwrap_or_else(|_| "0.0.0.0:8787".into()),
+        listen: env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".into()),
         key_id: required("WAKE_KEY_ID")?,
         wake_secret: secret.into_bytes(),
         agent_id: required("AGENT_ID")?,
