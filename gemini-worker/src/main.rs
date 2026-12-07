@@ -23,6 +23,7 @@ struct Config {
     front_door_url: String,
     front_door_token: String,
     gemini_api_key: String,
+    gemini_api_base_url: String,
     gemini_model: String,
     heartbeat_secs: u64,
     gemini_timeout_secs: u64,
@@ -97,6 +98,7 @@ fn load_config() -> Result<Config> {
         front_door_url: required("FRONT_DOOR_MCP_URL")?,
         front_door_token: required("FRONT_DOOR_TOKEN")?,
         gemini_api_key: required("GEMINI_API_KEY")?,
+        gemini_api_base_url: env::var("GEMINI_API_BASE_URL").unwrap_or_else(|_| "https://generativelanguage.googleapis.com/v1beta/models".into()),
         gemini_model: env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".into()),
         heartbeat_secs: env::var("HEARTBEAT_INTERVAL_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(300),
         gemini_timeout_secs: env::var("GEMINI_REQUEST_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(1800).max(60),
@@ -117,12 +119,25 @@ fn verify_signature(cfg: &Config, headers: &HeaderMap, body: &[u8]) -> Result<()
     mac.update(body);
     mac.verify_slice(&provided).map_err(|_|anyhow!("invalid wake signature"))
 }
-fn receipt_once(db: &Arc<Mutex<Connection>>, event_id: &str) -> Result<bool> {
+fn record_receipt(db: &Arc<Mutex<Connection>>, event_id: &str) -> Result<()> {
     let conn = db.lock().map_err(|_|anyhow!("wake receipt database lock poisoned"))?;
     let now = Utc::now().timestamp();
     conn.execute("DELETE FROM wake_receipts WHERE received_at < ?1", params![now - 120])?;
-    let changed = conn.execute("INSERT OR IGNORE INTO wake_receipts(event_id,received_at) VALUES(?1,?2)", params![event_id,now])?;
-    Ok(changed == 1)
+    // A receipt is observability/deduplication metadata, not an execution lock.
+    // The Bus claim is authoritative. Replayed wakes must be allowed to retry
+    // claim after a Worker restart or after the previous claim lease expires.
+    conn.execute(
+        "INSERT INTO wake_receipts(event_id,received_at) VALUES(?1,?2) ON CONFLICT(event_id) DO UPDATE SET received_at=excluded.received_at",
+        params![event_id, now],
+    )?;
+    Ok(())
+}
+fn activate_task(active: &Arc<Mutex<HashSet<String>>>, task_id: &str) -> Result<bool> {
+    let mut guard = active.lock().map_err(|_| anyhow!("active task lock poisoned"))?;
+    Ok(guard.insert(task_id.to_owned()))
+}
+fn release_task(active: &Arc<Mutex<HashSet<String>>>, task_id: &str) {
+    if let Ok(mut guard) = active.lock() { guard.remove(task_id); }
 }
 async fn health() -> &'static str { "ok" }
 async fn receive_wake(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Result<(StatusCode, &'static str), (StatusCode, String)> {
@@ -137,17 +152,15 @@ async fn receive_wake(State(state): State<AppState>, headers: HeaderMap, body: B
     if expiry <= Utc::now() || expiry <= issued || issued > Utc::now() + chrono::Duration::minutes(5) || expiry - issued > chrono::Duration::minutes(5) {
         return Err((StatusCode::GONE,"wake envelope expired or has invalid lifetime".into()));
     }
-    let fresh = receipt_once(&state.db,&event.event_id).map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
-    if !fresh { return Ok((StatusCode::ACCEPTED,"duplicate wake acknowledged")); }
-    {
-        let mut active=state.active.lock().map_err(|_|(StatusCode::INTERNAL_SERVER_ERROR,"active task lock poisoned".into()))?;
-        if !active.insert(event.task_id.clone()) { return Ok((StatusCode::ACCEPTED,"task already active")); }
-    }
+    record_receipt(&state.db,&event.event_id).map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
+    let activated = activate_task(&state.active,&event.task_id)
+        .map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
+    if !activated { return Ok((StatusCode::ACCEPTED,"task already active")); }
     let task_id=event.task_id.clone();
     let cloned=state.clone();
     tokio::spawn(async move {
         if let Err(e)=execute_task(cloned.clone(),event).await { error!(task=%task_id,error=%e,"Gemini Worker task failed"); }
-        if let Ok(mut active)=cloned.active.lock(){active.remove(&task_id);}
+        release_task(&cloned.active,&task_id);
     });
     Ok((StatusCode::ACCEPTED,"wake accepted"))
 }
@@ -223,7 +236,7 @@ async fn heartbeat(state: &AppState, task: &Task) -> Result<()> {
     Ok(())
 }
 async fn gemini_generate(state: &AppState, task: &Task) -> Result<String> {
-    let url=format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",state.cfg.gemini_model);
+    let url=format!("{}/{}:generateContent",state.cfg.gemini_api_base_url.trim_end_matches('/'),state.cfg.gemini_model);
     let response=state.gemini_http.post(url).header("x-goog-api-key",&state.cfg.gemini_api_key)
         .json(&json!({"contents":[{"role":"user","parts":[{"text":task.payload}]}]})).send().await?;
     let status=response.status();let body:GeminiResponse=response.json().await.context("decode Gemini response")?;
@@ -304,6 +317,7 @@ mod tests {
             front_door_url: "http://127.0.0.1:8585/mcp".into(),
             front_door_token: "test-token".into(),
             gemini_api_key: "test-api-key".into(),
+            gemini_api_base_url: "https://generativelanguage.googleapis.com/v1beta/models".into(),
             gemini_model: "test-model".into(),
             heartbeat_secs: 10,
             gemini_timeout_secs: 60,
@@ -330,12 +344,22 @@ mod tests {
     }
 
     #[test]
-    fn wake_receipt_is_idempotent_within_dedupe_window() {
+    fn duplicate_receipts_do_not_block_replayed_wake_execution() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute("CREATE TABLE wake_receipts(event_id TEXT PRIMARY KEY,received_at INTEGER NOT NULL)",[]).unwrap();
         let db = Arc::new(Mutex::new(conn));
-        assert!(receipt_once(&db,"event-1").unwrap());
-        assert!(!receipt_once(&db,"event-1").unwrap());
-        assert!(receipt_once(&db,"event-2").unwrap());
+        record_receipt(&db,"event-1").unwrap();
+        record_receipt(&db,"event-1").unwrap();
+        let count: i64 = db.lock().unwrap().query_row("SELECT COUNT(*) FROM wake_receipts WHERE event_id='event-1'",[],|r|r.get(0)).unwrap();
+        assert_eq!(count,1);
+
+        // In-process duplicates are coalesced while execution is active. Once
+        // a process has restarted (or the prior execution has ended), a replay
+        // is allowed to try the authoritative Bus claim again.
+        let active = Arc::new(Mutex::new(HashSet::new()));
+        assert!(activate_task(&active,"task-1").unwrap());
+        assert!(!activate_task(&active,"task-1").unwrap());
+        release_task(&active,"task-1");
+        assert!(activate_task(&active,"task-1").unwrap());
     }
 }
