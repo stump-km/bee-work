@@ -246,10 +246,17 @@ async fn execute_task(state: AppState, event: WakeEnvelope) -> Result<()> {
     };
     tokio::pin!(heartbeat_loop);
     let output=tokio::select!{
-        result=&mut model=>result?,
+        result=&mut model=>result,
         hb=&mut heartbeat_loop=>return Err(hb.err().unwrap_or_else(||anyhow!("heartbeat loop ended unexpectedly"))),
     };
-    complete(&state,&task,&output,false).await
+    match output {
+        Ok(content)=>complete(&state,&task,&content,false).await,
+        Err(model_error)=>{
+            let reason=format!("Gemini execution failed: {model_error:#}");
+            complete(&state,&task,&reason,true).await?;
+            Err(anyhow!(reason))
+        }
+    }
 }
 
 #[tokio::main]
