@@ -92,7 +92,7 @@ func (s *BusStore) finishWake(ctx context.Context, dispatcherID string,x *wakeDi
  s.mu.Lock();defer s.mu.Unlock();now:=formatUTC(s.currentTime())
  if deliveryErr==nil {_,err:=s.db.ExecContext(ctx,`UPDATE wake_outbox SET state='sent',lease_owner='',lease_expires='',last_error='',updated_at=? WHERE event_id=? AND state='leased' AND lease_owner=? AND lease_expires>?`,now,x.EventID,dispatcherID,now);if err!=nil{log.Printf("wake ack update event=%s: %v",x.EventID,err)};return}
  state:="pending";if x.Attempts>=maxAttempts{state="dead_letter"}
- _,err:=s.db.ExecContext(ctx,`UPDATE wake_outbox SET state=?,next_attempt_at=?,lease_owner='',lease_expires='',last_error=?,updated_at=? WHERE event_id=? AND state='leased' AND lease_owner=?`,state,formatUTC(s.currentTime().Add(wakeRetryDelay(x.Attempts))),truncateRunes(deliveryErr.Error(),500),now,x.EventID,dispatcherID)
+ _,err:=s.db.ExecContext(ctx,`UPDATE wake_outbox SET state=?,next_attempt_at=?,lease_owner='',lease_expires='',last_error=?,updated_at=? WHERE event_id=? AND state='leased' AND lease_owner=? AND lease_expires>?`,state,formatUTC(s.currentTime().Add(wakeRetryDelay(x.Attempts))),truncateRunes(deliveryErr.Error(),500),now,x.EventID,dispatcherID,now)
  if err!=nil{log.Printf("wake retry update event=%s: %v",x.EventID,err)}
 }
 func wakeRetryDelay(attempt int)time.Duration {if attempt<1{attempt=1};seconds:=1<<min(attempt-1,8);if seconds>300{seconds=300};jitter,err:=rand.Int(rand.Reader,big.NewInt(1000));if err!=nil{return time.Duration(seconds)*time.Second};return time.Duration(seconds)*time.Second+time.Duration(jitter.Int64())*time.Millisecond}
