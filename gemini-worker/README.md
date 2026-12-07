@@ -1,6 +1,6 @@
 # Gemini Worker (VPS)
 
-A Rust HTTP worker for bee-work event-wake tasks. It receives a minimal signed wake envelope, verifies and deduplicates it, claims only the exact task through Front Door, heartbeats during model execution, invokes Gemini, and commits through `complete_task`. The Bus remains authoritative; an HTTP 202 is only wake receipt.
+A Rust HTTP worker for bee-work event-wake tasks. It receives a minimal signed wake envelope, verifies it, records a short-lived receipt, coalesces concurrent in-process execution, and relies on the Bus claim to fence replays across restarts; it claims only the exact task through Front Door, heartbeats during model execution, invokes Gemini, and commits through `complete_task`. The Bus remains authoritative; an HTTP 202 is only wake receipt.
 
 ## Required environment
 
