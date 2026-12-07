@@ -25,12 +25,14 @@ struct Config {
     gemini_api_key: String,
     gemini_model: String,
     heartbeat_secs: u64,
+    gemini_timeout_secs: u64,
     wake_db: String,
 }
 #[derive(Clone)]
 struct AppState {
     cfg: Arc<Config>,
     http: Client,
+    gemini_http: Client,
     db: Arc<Mutex<Connection>>,
     active: Arc<Mutex<HashSet<String>>>,
 }
@@ -97,6 +99,7 @@ fn load_config() -> Result<Config> {
         gemini_api_key: required("GEMINI_API_KEY")?,
         gemini_model: env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".into()),
         heartbeat_secs: env::var("HEARTBEAT_INTERVAL_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(300),
+        gemini_timeout_secs: env::var("GEMINI_REQUEST_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(1800).max(60),
         wake_db: env::var("WAKE_DB_PATH").unwrap_or_else(|_| "./wake-receipts.sqlite".into()),
     })
 }
@@ -221,7 +224,7 @@ async fn heartbeat(state: &AppState, task: &Task) -> Result<()> {
 }
 async fn gemini_generate(state: &AppState, task: &Task) -> Result<String> {
     let url=format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",state.cfg.gemini_model);
-    let response=state.http.post(url).header("x-goog-api-key",&state.cfg.gemini_api_key)
+    let response=state.gemini_http.post(url).header("x-goog-api-key",&state.cfg.gemini_api_key)
         .json(&json!({"contents":[{"role":"user","parts":[{"text":task.payload}]}]})).send().await?;
     let status=response.status();let body:GeminiResponse=response.json().await.context("decode Gemini response")?;
     if !status.is_success(){return Err(anyhow!("Gemini API returned HTTP {status}: {}",body.error.unwrap_or(Value::Null)));}
@@ -276,7 +279,7 @@ async fn main() -> Result<()> {
     let cfg=Arc::new(load_config()?);
     let db=Connection::open(&cfg.wake_db).context("open wake receipt database")?;
     db.execute("CREATE TABLE IF NOT EXISTS wake_receipts(event_id TEXT PRIMARY KEY,received_at INTEGER NOT NULL)",[])?;
-    let state=AppState{cfg:cfg.clone(),http:Client::builder().timeout(Duration::from_secs(180)).build()?,db:Arc::new(Mutex::new(db)),active:Arc::new(Mutex::new(HashSet::new()))};
+    let state=AppState{cfg:cfg.clone(),http:Client::builder().timeout(Duration::from_secs(30)).build()?,gemini_http:Client::builder().timeout(Duration::from_secs(cfg.gemini_timeout_secs)).build()?,db:Arc::new(Mutex::new(db)),active:Arc::new(Mutex::new(HashSet::new()))};
     let app=Router::new().route("/healthz",get(health)).route("/wake",post(receive_wake)).layer(DefaultBodyLimit::max(64*1024)).with_state(state);
     let addr:SocketAddr=cfg.listen.parse().context("LISTEN_ADDR must be a socket address")?;
     let listener=TcpListener::bind(addr).await?;
@@ -303,6 +306,7 @@ mod tests {
             gemini_api_key: "test-api-key".into(),
             gemini_model: "test-model".into(),
             heartbeat_secs: 10,
+            gemini_timeout_secs: 60,
             wake_db: ":memory:".into(),
         }
     }
